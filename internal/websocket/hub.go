@@ -395,6 +395,22 @@ func (h *Hub) handleIncomingEvent(client *Client, msg IncomingWSMessage) {
 			}
 			return
 		}
+		if strings.Contains(data.EventName, ":connection-") && !strings.HasPrefix(data.EventName, client.TenantID+":") {
+			ackPayload := map[string]interface{}{
+				"event": "subscribe-event-ack",
+				"data": map[string]interface{}{
+					"requestId": data.RequestID,
+					"status":    "error",
+					"message":   "event does not belong to authenticated tenant",
+				},
+			}
+			bytes, _ := json.Marshal(ackPayload)
+			select {
+			case client.Send <- bytes:
+			default:
+			}
+			return
+		}
 		h.subscribe(client, data.EventName)
 
 		ackPayload := map[string]interface{}{

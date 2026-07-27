@@ -1,8 +1,10 @@
 package email
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -17,21 +19,26 @@ import (
 	"github.com/emersion/go-imap/client"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
 
 // DB models
 type Email struct {
-	ID             int64     `json:"id,string"`
-	Email          string    `json:"email"`
-	Password       *string   `json:"password,omitempty"`
-	EmailAccountID *string   `json:"email_account_id,omitempty"`
-	Provider       *string   `json:"provider,omitempty"`
-	Status         *string   `json:"status,omitempty"`
-	LastError      *string   `json:"last_error,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID                int64      `json:"id,string"`
+	Email             string     `json:"email"`
+	Password          *string    `json:"password,omitempty"`
+	EmailAccountID    *string    `json:"email_account_id,omitempty"`
+	Provider          *string    `json:"provider,omitempty"`
+	Status            *string    `json:"status,omitempty"`
+	LastError         *string    `json:"last_error,omitempty"`
+	WebhookExpiresAt  *time.Time `json:"webhook_expires_at,omitempty"`
+	LastHealthCheckAt *time.Time `json:"last_health_check_at,omitempty"`
+	LastWebhookAt     *time.Time `json:"last_webhook_at,omitempty"`
+	LastSyncAt        *time.Time `json:"last_sync_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 type EmailMessage struct {
@@ -75,16 +82,16 @@ type UpdateEmailPayload struct {
 }
 
 type EmailHandler struct {
-	dbPool      *pgxpool.Pool
-	redisClient *redis.Client
-	asynqClient *scheduler.Client
+	dbPool         *pgxpool.Pool
+	redisClient    *redis.Client
+	emailaggClient *scheduler.Client
 }
 
-func NewEmailHandler(dbPool *pgxpool.Pool, redisClient *redis.Client, asynqClient *scheduler.Client) *EmailHandler {
+func NewEmailHandler(dbPool *pgxpool.Pool, redisClient *redis.Client, emailaggClient *scheduler.Client) *EmailHandler {
 	return &EmailHandler{
-		dbPool:      dbPool,
-		redisClient: redisClient,
-		asynqClient: asynqClient,
+		dbPool:         dbPool,
+		redisClient:    redisClient,
+		emailaggClient: emailaggClient,
 	}
 }
 
@@ -106,6 +113,7 @@ func (h *EmailHandler) RegisterRoutes(r chi.Router, auth *middleware.AuthMiddlew
 		r.Use(auth.TenantAuth)
 		r.With(middleware.ValidateBody[InitializeConnectionPayload]()).Post("/initialize", h.InitializeConnection)
 		r.Delete("/{email_account_id}", h.DisconnectEmailConnection)
+		r.Post("/{email_account_id}/health-check", h.HealthCheckEmailConnection)
 	})
 
 	r.Route("/email-message", func(r chi.Router) {
@@ -167,7 +175,8 @@ func (h *EmailHandler) FindAllEmails(w http.ResponseWriter, r *http.Request) {
 
 	selectQuery := fmt.Sprintf(`
 		SELECT e.id, e.email, e.password, e.created_at, e.updated_at,
-		       ma.id as email_account_id, ma.provider, ma.status, ma.last_error
+		       ma.id as email_account_id, ma.provider, ma.status, ma.last_error,
+		       ma.webhook_expires_at, ma.last_health_check_at, ma.last_webhook_at, ma.last_sync_at
 		FROM "%s".email e
 		LEFT JOIN master.email_accounts ma ON ma.tenant_id = $1 AND ma.email = e.email
 		%s 
@@ -189,7 +198,7 @@ func (h *EmailHandler) FindAllEmails(w http.ResponseWriter, r *http.Request) {
 	var emails []Email
 	for rows.Next() {
 		var em Email
-		if err := rows.Scan(&em.ID, &em.Email, &em.Password, &em.CreatedAt, &em.UpdatedAt, &em.EmailAccountID, &em.Provider, &em.Status, &em.LastError); err == nil {
+		if err := rows.Scan(&em.ID, &em.Email, &em.Password, &em.CreatedAt, &em.UpdatedAt, &em.EmailAccountID, &em.Provider, &em.Status, &em.LastError, &em.WebhookExpiresAt, &em.LastHealthCheckAt, &em.LastWebhookAt, &em.LastSyncAt); err == nil {
 			emails = append(emails, em)
 		}
 	}
@@ -205,11 +214,12 @@ func (h *EmailHandler) FindOneEmail(w http.ResponseWriter, r *http.Request) {
 	var em Email
 	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
 		SELECT e.id, e.email, e.password, e.created_at, e.updated_at,
-		       ma.id as email_account_id, ma.provider, ma.status, ma.last_error
+		       ma.id as email_account_id, ma.provider, ma.status, ma.last_error,
+		       ma.webhook_expires_at, ma.last_health_check_at, ma.last_webhook_at, ma.last_sync_at
 		FROM "%s".email e
 		LEFT JOIN master.email_accounts ma ON ma.tenant_id = $1 AND ma.email = e.email
 		WHERE e.id = $2
-	`, tenantID), tenantID, id).Scan(&em.ID, &em.Email, &em.Password, &em.CreatedAt, &em.UpdatedAt, &em.EmailAccountID, &em.Provider, &em.Status, &em.LastError)
+	`, tenantID), tenantID, id).Scan(&em.ID, &em.Email, &em.Password, &em.CreatedAt, &em.UpdatedAt, &em.EmailAccountID, &em.Provider, &em.Status, &em.LastError, &em.WebhookExpiresAt, &em.LastHealthCheckAt, &em.LastWebhookAt, &em.LastSyncAt)
 
 	if err != nil {
 		response.Error(w, http.StatusNotFound, fmt.Sprintf("email dengan id: %d tidak ditemukan", id), err)
@@ -672,37 +682,167 @@ func (h *EmailHandler) ConnectCloudflare(w http.ResponseWriter, r *http.Request)
 func (h *EmailHandler) DisconnectEmailConnection(w http.ResponseWriter, r *http.Request) {
 	uCtx, _ := middleware.GetUserContext(r.Context())
 	tenantID := uCtx.TenantID
-	emailAccountID := chi.URLParam(r, "email_account_id")
-
-	// 1. Verify connection exists and belongs to tenant
-	var provider string
-	err := h.dbPool.QueryRow(r.Context(), `
-		SELECT provider FROM master.email_accounts 
-		WHERE id = $1 AND tenant_id = $2
-	`, emailAccountID, tenantID).Scan(&provider)
-	if err != nil {
-		response.Error(w, http.StatusNotFound, "Koneksi email tidak ditemukan", err)
+	emailAccountID := strings.TrimSpace(chi.URLParam(r, "email_account_id"))
+	if _, err := uuid.Parse(emailAccountID); err != nil {
+		response.Error(w, http.StatusBadRequest, "ID koneksi email tidak valid")
 		return
 	}
 
-	// 2. Publish disconnect event to Redis pubsub for active connection terminations (e.g. IMAP)
-	err = h.redisClient.Publish(r.Context(), "email_connections:disconnect", emailAccountID).Err()
+	var currentStatus string
+	err := h.dbPool.QueryRow(r.Context(), `
+		SELECT status FROM master.email_accounts
+		WHERE id = $1 AND tenant_id = $2
+	`, emailAccountID, tenantID).Scan(&currentStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		response.Error(w, http.StatusNotFound, "Koneksi email tidak ditemukan", err)
+		return
+	}
 	if err != nil {
-		slog.Error("failed to publish disconnect event to Redis", "id", emailAccountID, "err", err)
+		response.Error(w, http.StatusInternalServerError, "Gagal memeriksa koneksi email", err)
+		return
 	}
 
-	// 3. Enqueue the cleanups task to Asynq
-	payload := scheduler.EmailDisconnectPayload{
-		EmailAccountID: emailAccountID,
+	normalizedStatus := strings.ToUpper(strings.TrimSpace(currentStatus))
+	if normalizedStatus == "" {
+		response.Error(w, http.StatusConflict, "Status koneksi email tidak valid")
+		return
 	}
-	err = scheduler.EnqueueTask(h.asynqClient, r.Context(), scheduler.TypeEmailDisconnect, tenantID, "", payload, time.Time{})
-	if err != nil {
-		slog.Error("failed to enqueue disconnect task in Asynq", "id", emailAccountID, "err", err)
+	if normalizedStatus == "DISCONNECTED" {
+		response.JSON(w, http.StatusAccepted, map[string]string{
+			"email_account_id": emailAccountID,
+			"status":           normalizedStatus,
+		})
+		return
+	}
+	alreadyDisconnecting := normalizedStatus == "DISCONNECTING"
+
+	if !alreadyDisconnecting {
+		result, err := h.dbPool.Exec(r.Context(), `
+			UPDATE master.email_accounts
+			SET status = 'DISCONNECTING', updated_at = NOW()
+			WHERE id = $1 AND tenant_id = $2 AND status = $3
+		`, emailAccountID, tenantID, currentStatus)
+		if err != nil {
+			response.Error(w, http.StatusInternalServerError, "Gagal memperbarui status koneksi email", err)
+			return
+		}
+		if result.RowsAffected() == 0 {
+			response.Error(w, http.StatusConflict, "Status koneksi email telah berubah, silakan coba lagi")
+			return
+		}
+	}
+
+	requestedBy := strings.TrimSpace(uCtx.Role)
+	if requestedBy == "" {
+		requestedBy = "tenant"
+	}
+	payload := scheduler.EmailDisconnectPayload{
+		TenantID:       tenantID,
+		EmailAccountID: emailAccountID,
+		RequestedBy:    requestedBy,
+	}
+	if err := scheduler.EnqueueEmailDisconnect(h.emailaggClient, r.Context(), payload); err != nil {
+		if !alreadyDisconnecting {
+			restoreCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			restoreResult, restoreErr := h.dbPool.Exec(restoreCtx, `
+				UPDATE master.email_accounts
+				SET status = $3, updated_at = NOW()
+				WHERE id = $1 AND tenant_id = $2 AND status = 'DISCONNECTING'
+			`, emailAccountID, tenantID, currentStatus)
+			if restoreErr != nil || restoreResult.RowsAffected() == 0 {
+				slog.Error("failed to restore email connection status after enqueue failure", "id", emailAccountID, "status", currentStatus, "err", restoreErr)
+			}
+		}
+		slog.Error("failed to enqueue disconnect task in emailagg", "id", emailAccountID, "err", err)
 		response.Error(w, http.StatusInternalServerError, "Gagal memproses pemutusan koneksi", err)
 		return
 	}
 
-	w.WriteHeader(http.StatusNoContent)
+	if err := h.redisClient.Publish(r.Context(), "email_connections:disconnect", emailAccountID).Err(); err != nil {
+		slog.Error("failed to publish disconnect event to Redis", "id", emailAccountID, "err", err)
+	}
+
+	response.JSON(w, http.StatusAccepted, map[string]string{
+		"email_account_id": emailAccountID,
+		"status":           "DISCONNECTING",
+	})
+}
+
+func (h *EmailHandler) HealthCheckEmailConnection(w http.ResponseWriter, r *http.Request) {
+	uCtx, _ := middleware.GetUserContext(r.Context())
+	tenantID := uCtx.TenantID
+	emailAccountID := strings.TrimSpace(chi.URLParam(r, "email_account_id"))
+	if _, err := uuid.Parse(emailAccountID); err != nil {
+		response.Error(w, http.StatusBadRequest, "ID koneksi email tidak valid")
+		return
+	}
+
+	var provider, status string
+	err := h.dbPool.QueryRow(r.Context(), `
+		SELECT provider, status
+		FROM master.email_accounts
+		WHERE id = $1 AND tenant_id = $2
+	`, emailAccountID, tenantID).Scan(&provider, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		response.Error(w, http.StatusNotFound, "Koneksi email tidak ditemukan", err)
+		return
+	}
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, "Gagal memeriksa koneksi email", err)
+		return
+	}
+
+	normalizedStatus := strings.ToUpper(strings.TrimSpace(status))
+	if normalizedStatus == "" {
+		response.Error(w, http.StatusConflict, "Status koneksi email tidak valid")
+		return
+	}
+	if normalizedStatus == "DISCONNECTED" || normalizedStatus == "DISCONNECTING" {
+		response.Error(w, http.StatusConflict, "Koneksi email tidak dapat diperiksa dalam status "+normalizedStatus)
+		return
+	}
+
+	normalizedProvider := strings.ToLower(strings.TrimSpace(provider))
+	if normalizedProvider != "gmail" && normalizedProvider != "outlook" {
+		response.Error(w, http.StatusUnprocessableEntity, "Provider koneksi email tidak mendukung health check")
+		return
+	}
+
+	rateLimitKey := "email-connections:health-check:" + tenantID + ":" + emailAccountID
+	acquired, err := h.redisClient.SetNX(r.Context(), rateLimitKey, "1", time.Minute).Result()
+	if err != nil {
+		response.Error(w, http.StatusInternalServerError, "Gagal menerapkan batas health check", err)
+		return
+	}
+	if !acquired {
+		response.Error(w, http.StatusTooManyRequests, "Health check hanya dapat diminta sekali per menit")
+		return
+	}
+
+	requestedBy := strings.TrimSpace(uCtx.Role)
+	if requestedBy == "" {
+		requestedBy = "tenant"
+	}
+	payload := scheduler.EmailHealthCheckPayload{
+		TenantID:       tenantID,
+		EmailAccountID: emailAccountID,
+		RequestedBy:    requestedBy,
+	}
+	if err := scheduler.EnqueueEmailHealthCheck(h.emailaggClient, r.Context(), payload); err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if cleanupErr := h.redisClient.Del(cleanupCtx, rateLimitKey).Err(); cleanupErr != nil {
+			slog.Error("failed to release health-check rate limit after enqueue failure", "id", emailAccountID, "err", cleanupErr)
+		}
+		response.Error(w, http.StatusInternalServerError, "Gagal menjadwalkan health check", err)
+		return
+	}
+
+	response.JSON(w, http.StatusAccepted, map[string]string{
+		"email_account_id": emailAccountID,
+		"status":           "QUEUED",
+	})
 }
 
 type InitializeConnectionPayload struct {
@@ -740,4 +880,3 @@ func (h *EmailHandler) InitializeConnection(w http.ResponseWriter, r *http.Reque
 		"email_account_id": emailAccountID,
 	})
 }
-

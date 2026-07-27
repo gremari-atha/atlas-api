@@ -16,6 +16,8 @@ const (
 	TypeSubsEndDisable       = "subsEndDisableAccount"
 	TypeNetflixResetPassword = "netflixResetPassword"
 	TypeEmailDisconnect      = "email:disconnect"
+	TypeEmailHealthCheck     = "email:health-check"
+	QueueEmailAgg            = "emailagg"
 )
 
 // BasePayload wraps task data with tenant and task ID context
@@ -48,7 +50,16 @@ type NetflixResetPasswordPayload struct {
 
 // EmailDisconnectPayload data details
 type EmailDisconnectPayload struct {
+	TenantID       string `json:"tenant_id"`
 	EmailAccountID string `json:"email_account_id"`
+	RequestedBy    string `json:"requested_by"`
+}
+
+// EmailHealthCheckPayload is the emailagg health-check contract.
+type EmailHealthCheckPayload struct {
+	TenantID       string `json:"tenant_id"`
+	EmailAccountID string `json:"email_account_id"`
+	RequestedBy    string `json:"requested_by"`
 }
 
 // Client manages task enqueuing using Asynq
@@ -96,6 +107,54 @@ func EnqueueTask[T any](c *Client, ctx context.Context, taskType string, tenantI
 	_, err = c.asynqClient.EnqueueContext(ctx, task, opts...)
 	if err != nil {
 		return fmt.Errorf("failed to enqueue task: %w", err)
+	}
+
+	return nil
+}
+
+// NewEmailDisconnectTask constructs the flat payload consumed by emailagg.
+func NewEmailDisconnectTask(payload EmailDisconnectPayload) (*asynq.Task, error) {
+	return newEmailAggTask(TypeEmailDisconnect, payload)
+}
+
+// NewEmailHealthCheckTask constructs the flat payload consumed by emailagg.
+func NewEmailHealthCheckTask(payload EmailHealthCheckPayload) (*asynq.Task, error) {
+	return newEmailAggTask(TypeEmailHealthCheck, payload)
+}
+
+func newEmailAggTask(taskType string, payload any) (*asynq.Task, error) {
+	bytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal emailagg task payload: %w", err)
+	}
+
+	return asynq.NewTask(taskType, bytes), nil
+}
+
+// EnqueueEmailDisconnect sends a disconnect task only to the emailagg queue.
+func EnqueueEmailDisconnect(c *Client, ctx context.Context, payload EmailDisconnectPayload) error {
+	task, err := NewEmailDisconnectTask(payload)
+	if err != nil {
+		return err
+	}
+
+	return enqueueEmailAggTask(c, ctx, task)
+}
+
+// EnqueueEmailHealthCheck sends a health-check task only to the emailagg queue.
+func EnqueueEmailHealthCheck(c *Client, ctx context.Context, payload EmailHealthCheckPayload) error {
+	task, err := NewEmailHealthCheckTask(payload)
+	if err != nil {
+		return err
+	}
+
+	return enqueueEmailAggTask(c, ctx, task)
+}
+
+func enqueueEmailAggTask(c *Client, ctx context.Context, task *asynq.Task) error {
+	_, err := c.asynqClient.EnqueueContext(ctx, task, asynq.Queue(QueueEmailAgg))
+	if err != nil {
+		return fmt.Errorf("failed to enqueue emailagg task: %w", err)
 	}
 
 	return nil

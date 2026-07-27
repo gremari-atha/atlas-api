@@ -15,8 +15,22 @@ type EmailEvent struct {
 	From          string `json:"from"`
 	Date          string `json:"date"`
 	Subject       string `json:"subject"`
+	Context       string `json:"context"`
 	ExtractMethod string `json:"extract_method"`
 	Data          string `json:"data"`
+}
+
+// EmailEventName returns the tenant-scoped WebSocket event name for an email event.
+func EmailEventName(tenantID, emailAddress, eventContext string) string {
+	replacer := strings.NewReplacer(".", "_", "@", "_")
+	sanitizedEmail := replacer.Replace(strings.ToLower(strings.TrimSpace(emailAddress)))
+
+	eventContext = strings.TrimSpace(eventContext)
+	if eventContext == "" {
+		return sanitizedEmail
+	}
+
+	return strings.Join([]string{strings.TrimSpace(tenantID), sanitizedEmail, eventContext}, ":")
 }
 
 type EventRelay struct {
@@ -56,11 +70,7 @@ func (er *EventRelay) Start(ctx context.Context) {
 					continue
 				}
 
-				// Sanitize the email address matching existing emailforward format (e.g. info_netflix_com)
-				replacer := strings.NewReplacer(".", "_", "@", "_")
-				sanitizedEmail := replacer.Replace(strings.ToLower(event.From))
-				
-				eventName := sanitizedEmail
+				eventName := EmailEventName(event.TenantID, event.From, event.Context)
 
 				slog.Debug("Relaying email event to WebSockets", "eventName", eventName, "tenantID", event.TenantID)
 
@@ -69,6 +79,7 @@ func (er *EventRelay) Start(ctx context.Context) {
 					"from":           event.From,
 					"date":           event.Date,
 					"subject":        event.Subject,
+					"context":        event.Context,
 					"extract_method": event.ExtractMethod,
 					"data":           event.Data,
 				})

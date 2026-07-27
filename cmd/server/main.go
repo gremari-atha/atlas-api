@@ -111,6 +111,17 @@ func main() {
 	}
 	defer asynqClient.Close()
 
+	emailaggRedisURL := os.Getenv("EMAILAGG_REDIS_URL")
+	if emailaggRedisURL == "" {
+		emailaggRedisURL = redisURL
+	}
+	emailaggClient, err := scheduler.NewClient(emailaggRedisURL)
+	if err != nil {
+		slog.Error("failed to initialize emailagg asynq client", "err", err)
+		os.Exit(1)
+	}
+	defer emailaggClient.Close()
+
 	// Initialize Email Forward background worker
 	emailForwardWorker := emailforward.NewEmailForwardWorker(dbPool, wsHub)
 	emailForwardWorker.Start(ctx)
@@ -168,7 +179,7 @@ func main() {
 	emailForwardHandler := emailforward.NewEmailForwardHandler(dbPool)
 	emailForwardHandler.RegisterRoutes(r)
 
-	emailHandler := email.NewEmailHandler(dbPool, redisClient, asynqClient)
+	emailHandler := email.NewEmailHandler(dbPool, redisClient, emailaggClient)
 	emailHandler.RegisterRoutes(r, auth)
 
 	botHandler := bot.NewBotHandler(dbPool, wsHub)

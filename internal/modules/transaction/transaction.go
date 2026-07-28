@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -154,6 +155,21 @@ type UpdateEmailSubjectPayload struct {
 	Subject       *string `json:"subject"`
 	Context       *string `json:"context"`
 	ExtractMethod *string `json:"extract_method"`
+}
+
+var emailEventContextPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+func validateEmailSubjectEventContext(contextValue *string, extractMethod string) error {
+	switch strings.ToUpper(strings.TrimSpace(extractMethod)) {
+	case "RAW", "OTP_EXTRACT", "NETFLIX_URL_EXTRACT":
+	default:
+		return nil
+	}
+
+	if contextValue == nil || !emailEventContextPattern.MatchString(strings.TrimSpace(*contextValue)) {
+		return fmt.Errorf("context is required and must contain only letters, numbers, underscores, or hyphens for extract method %s", extractMethod)
+	}
+	return nil
 }
 
 type TransactionHandler struct {
@@ -418,9 +434,13 @@ func (h *TransactionHandler) FindAllTransactions(w http.ResponseWriter, r *http.
 }
 
 func (h *TransactionHandler) FindOneTransaction(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	h.writeTransactionResponse(w, r, id, false)
+}
+
+func (h *TransactionHandler) writeTransactionResponse(w http.ResponseWriter, r *http.Request, id string, includeAccountUsers bool) {
 	uCtx, _ := middleware.GetUserContext(r.Context())
 	tenantID := uCtx.TenantID
-	id := chi.URLParam(r, "id")
 
 	var t Transaction
 	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
@@ -522,6 +542,20 @@ func (h *TransactionHandler) FindOneTransaction(w http.ResponseWriter, r *http.R
 		t.Items = []TransactionItem{}
 	}
 
+	if includeAccountUsers {
+		users := make([]UserInfo, 0, len(t.Items))
+		for _, item := range t.Items {
+			if item.User != nil {
+				users = append(users, *item.User)
+			}
+		}
+		response.JSON(w, http.StatusOK, map[string]interface{}{
+			"transaction":  t,
+			"account_user": users,
+		})
+		return
+	}
+
 	response.JSON(w, http.StatusOK, t)
 }
 
@@ -541,7 +575,7 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 		if err == nil {
 			// Idempotent hit: return existing transaction details
 			slog.Info("idempotency check hit, returning existing transaction", "transaction_id", payload.ID)
-			h.FindOneTransaction(w, r)
+			h.writeTransactionResponse(w, r, payload.ID, true)
 			return
 		}
 	}
@@ -1405,6 +1439,10 @@ func (h *TransactionHandler) CreateEmailSubject(w http.ResponseWriter, r *http.R
 	uCtx, _ := middleware.GetUserContext(r.Context())
 	tenantID := uCtx.TenantID
 	payload := middleware.GetBody[CreateEmailSubjectPayload](r)
+	if err := validateEmailSubjectEventContext(payload.Context, payload.ExtractMethod); err != nil {
+		response.Error(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	var s EmailSubject
 	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
@@ -1438,6 +1476,29 @@ func (h *TransactionHandler) UpdateEmailSubject(w http.ResponseWriter, r *http.R
 		return
 	}
 	defer tx.Rollback(r.Context())
+
+	var currentContext *string
+	var currentExtractMethod string
+	err = tx.QueryRow(r.Context(), fmt.Sprintf(`
+		SELECT context, extract_method FROM "%s".email_subject WHERE id = $1
+	`, tenantID), id).Scan(&currentContext, &currentExtractMethod)
+	if err != nil {
+		response.Error(w, http.StatusNotFound, fmt.Sprintf("emailSubject dengan id: %d tidak ditemukan", id), err)
+		return
+	}
+
+	effectiveContext := currentContext
+	if payload.Context != nil {
+		effectiveContext = payload.Context
+	}
+	effectiveExtractMethod := currentExtractMethod
+	if payload.ExtractMethod != nil {
+		effectiveExtractMethod = *payload.ExtractMethod
+	}
+	if err := validateEmailSubjectEventContext(effectiveContext, effectiveExtractMethod); err != nil {
+		response.Error(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	// Build update query
 	query := fmt.Sprintf(`UPDATE "%s".email_subject SET `, tenantID)

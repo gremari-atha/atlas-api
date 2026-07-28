@@ -114,7 +114,6 @@ func (h *EmailForwardHandler) GetEmailSubject(w http.ResponseWriter, r *http.Req
 // EmailForwardWorker processes queued emails
 type EmailForwardWorker struct {
 	dbPool       *pgxpool.Pool
-	wsHub        *websocket.Hub
 	pollInterval time.Duration
 	staleTimeout time.Duration
 	retryDelay   time.Duration
@@ -125,12 +124,11 @@ type EmailForwardWorker struct {
 	done         chan struct{}
 }
 
-func NewEmailForwardWorker(dbPool *pgxpool.Pool, wsHub *websocket.Hub) *EmailForwardWorker {
+func NewEmailForwardWorker(dbPool *pgxpool.Pool, _ *websocket.Hub) *EmailForwardWorker {
 	dbTimeoutVal := config.GetEnvAsDurationMs("DB_TIMEOUT", 5000*time.Millisecond)
 
 	return &EmailForwardWorker{
 		dbPool:       dbPool,
-		wsHub:        wsHub,
 		pollInterval: 200 * time.Millisecond,
 		staleTimeout: 5 * time.Minute,
 		retryDelay:   5 * time.Second,
@@ -397,16 +395,8 @@ func (w *EmailForwardWorker) processPayload(payloadJson string) error {
 						return fmt.Errorf("failed to insert email message record: %w", err)
 					}
 
-					sanitizedEmail := parser.SanitizeEmail(e.From)
-					eventName := sanitizedEmail
-
-					go w.wsHub.BroadcastEvent(eventName, map[string]interface{}{
-						"from":           e.From,
-						"date":           e.Date,
-						"subject":        e.Subject,
-						"extract_method": es.ExtractMethod,
-						"data":           *data,
-					})
+					// This legacy worker has no Redis publisher. Do not fall back to a
+					// global bare WebSocket event; emailagg owns contextual event fanout.
 				}
 			}
 		}

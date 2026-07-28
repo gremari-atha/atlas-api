@@ -403,7 +403,7 @@ func (h *AccountHandler) FindAll(w http.ResponseWriter, r *http.Request) {
 				accounts[i].ProfileCount = sb.ProfileCount
 				accounts[i].MaxUser = sb.MaxAllow + sb.MaxDisallow
 				accounts[i].UserCount = sb.ActiveAllow + sb.ActiveDisallow
-				
+
 				// Refine Status
 				if accounts[i].Status != "disable" {
 					totalActive := sb.ActiveAllow + sb.ActiveDisallow
@@ -1278,10 +1278,6 @@ func (h *AccountHandler) registerModifiersToTaskQueue(tenantID string, accountID
 				continue
 			}
 			executeAt = *batchEnd
-
-			// Get account password
-			var accPass string
-			_ = h.dbPool.QueryRow(context.Background(), fmt.Sprintf(`SELECT account_password FROM "%s".account WHERE id = $1`, tenantID), accountID).Scan(&accPass)
 
 			payload = scheduler.NetflixResetPasswordPayload{
 				AccountID: accountID,

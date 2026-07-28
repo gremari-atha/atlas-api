@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -33,33 +32,69 @@ var upgrader = websocket.Upgrader{
 type TaskCachedStatus struct {
 	Status       string
 	ErrorMessage string
+	TenantID     string
+	ExecutionID  string
+	CompletionID string
 	Timestamp    time.Time
+}
+
+type taskRoute struct {
+	ClientID        string
+	TenantID        string
+	BotName         string
+	ExecutionID     string
+	LegacyEventName string
+}
+
+type taskCompletion struct {
+	TenantID     string
+	BotName      string
+	ExecutionID  string
+	CompletionID string
+}
+
+type pendingBotRequest struct {
+	RequesterID string
+	RequestID   string
+	Event       string
+	BotName     string
+	CreatedAt   time.Time
 }
 
 // Hub maintains the set of active clients and broadcasts messages to clients.
 type Hub struct {
-	dbPool     *pgxpool.Pool
-	clients    map[string]*Client
-	register   chan *Client
-	unregister chan *Client
-	events     map[string]map[string]*Client // eventName -> clientId -> Client
-	mutex      sync.RWMutex
-	dbTimeout  time.Duration
-	taskBots   map[string]string // taskId -> clientId
-	taskCache  map[string]TaskCachedStatus
+	dbPool           *pgxpool.Pool
+	clients          map[string]*Client
+	register         chan *Client
+	unregister       chan *Client
+	events           map[string]map[string]*Client // eventName -> clientId -> Client
+	mutex            sync.RWMutex
+	dbTimeout        time.Duration
+	taskRoutes       map[string]taskRoute // taskId -> authenticated assignment
+	taskCache        map[string]TaskCachedStatus
+	taskCompletions  map[string]taskCompletion
+	subscriptions    map[string]map[string]string // clientId -> subscriptionId -> eventName
+	subscriptionRefs map[string]map[string]int    // clientId -> eventName -> count
+	pendingBot       map[string][]pendingBotRequest
+	ledger           *taskLedgerStore
 }
 
 // NewHub constructs a new Connection Hub
 func NewHub(dbPool *pgxpool.Pool) *Hub {
 	return &Hub{
-		dbPool:     dbPool,
-		clients:    make(map[string]*Client),
-		register:   make(chan *Client),
-		unregister: make(chan *Client),
-		events:     make(map[string]map[string]*Client),
-		dbTimeout:  config.GetEnvAsDurationMs("DB_TIMEOUT", 5000*time.Millisecond),
-		taskBots:   make(map[string]string),
-		taskCache:  make(map[string]TaskCachedStatus),
+		dbPool:           dbPool,
+		clients:          make(map[string]*Client),
+		register:         make(chan *Client),
+		unregister:       make(chan *Client),
+		events:           make(map[string]map[string]*Client),
+		dbTimeout:        config.GetEnvAsDurationMs("DB_TIMEOUT", 5000*time.Millisecond),
+		taskRoutes:       make(map[string]taskRoute),
+		taskCache:        make(map[string]TaskCachedStatus),
+		taskCompletions:  make(map[string]taskCompletion),
+		subscriptions:    make(map[string]map[string]string),
+		subscriptionRefs: make(map[string]map[string]int),
+		pendingBot:       make(map[string][]pendingBotRequest),
+		ledger:           newTaskLedgerStore(dbPool),
 	}
 }
 
@@ -89,10 +124,20 @@ func (h *Hub) Run(ctx context.Context) {
 						delete(h.events, eventName)
 					}
 				}
-				// Clean task mappings for this bot
-				for tId, cId := range h.taskBots {
-					if cId == client.ID {
-						delete(h.taskBots, tId)
+				delete(h.subscriptions, client.ID)
+				delete(h.subscriptionRefs, client.ID)
+				delete(h.pendingBot, client.ID)
+				for botID, pending := range h.pendingBot {
+					kept := pending[:0]
+					for _, request := range pending {
+						if request.RequesterID != client.ID {
+							kept = append(kept, request)
+						}
+					}
+					if len(kept) == 0 {
+						delete(h.pendingBot, botID)
+					} else {
+						h.pendingBot[botID] = kept
 					}
 				}
 				h.mutex.Unlock()
@@ -127,11 +172,19 @@ func (h *Hub) AuthenticateAndUpgrade(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing required connection params (token, connection_name, connection_type)", http.StatusBadRequest)
 		return
 	}
+	if strings.Contains(name, ":") {
+		http.Error(w, "connection_name cannot contain ':'", http.StatusBadRequest)
+		return
+	}
+	if connType != connectionTypeBot && connType != connectionTypeClient {
+		http.Error(w, "invalid connection_type", http.StatusBadRequest)
+		return
+	}
 
 	// 1. Authenticate connection based on type
 	var tenantID string
 
-	if connType == "BOT" {
+	if connType == connectionTypeBot {
 		// API Key authentication for bots
 		err := h.dbPool.QueryRow(r.Context(), "SELECT id FROM master.tenant WHERE api_key = $1", token).Scan(&tenantID)
 		if err != nil {
@@ -253,16 +306,37 @@ func (h *Hub) BroadcastEvent(eventName string, payload interface{}) {
 // DispatchTask selects an available BOT for the tenant and sends the task dispatch frame.
 // Returns the dispatched bot client ID, or empty string if failed/no bot available.
 func (h *Hub) DispatchTask(ctx context.Context, taskId string, tenantId string, module string, taskType string, payload interface{}) (string, error) {
+	if !validTaskID(taskId) || tenantId == "" {
+		return "", fmt.Errorf("task ID and tenant ID are required")
+	}
+	if numericTaskIDPattern.MatchString(taskId) && !isNumericTaskID(taskId) {
+		return "", fmt.Errorf("numeric task ID is out of range")
+	}
+	if isNumericTaskID(taskId) && h.ledger != nil {
+		owned, err := h.ledger.taskBelongsToTenant(ctx, taskId, tenantId)
+		if err != nil {
+			return "", fmt.Errorf("verify task ownership: %w", err)
+		}
+		if !owned {
+			return "", fmt.Errorf("task does not belong to authenticated tenant")
+		}
+	}
+
 	h.mutex.Lock()
+	if _, assigned := h.taskRoutes[tenantTaskKey(tenantId, taskId)]; assigned {
+		h.mutex.Unlock()
+		return "", fmt.Errorf("task is already assigned")
+	}
 	bot := h.getAvailableBot(tenantId)
 	if bot == nil {
 		h.mutex.Unlock()
-		// Replicate NestJS behavior: Update database status to FAILED if no bot available
-		isDbTask := regexp.MustCompile(`^\d+$`).MatchString(taskId)
-		if isDbTask {
+		status := "FAILED"
+		if isNumericTaskID(taskId) && h.dbPool != nil {
+			status = "QUEUED"
+			taskIDValue, _ := numericTaskIDValue(taskId)
 			_, err := h.dbPool.Exec(ctx,
-				"UPDATE master.task_queue SET status = 'FAILED', error_message = 'no bot available to handle the task', updated_at = NOW() WHERE id = $1",
-				taskId,
+				"UPDATE master.task_queue SET error_message = 'no bot available to handle the task', updated_at = NOW() WHERE id = $1 AND tenant_id = $2",
+				taskIDValue, tenantId,
 			)
 			if err != nil {
 				slog.Error("failed to update task queue on no bot available", "task_id", taskId, "err", err)
@@ -271,37 +345,82 @@ func (h *Hub) DispatchTask(ctx context.Context, taskId string, tenantId string, 
 
 		h.BroadcastEvent("task:status:"+taskId, map[string]interface{}{
 			"taskId":        taskId,
-			"status":        "FAILED",
+			"status":        status,
 			"error_message": "no bot available to handle the task",
 		})
+		h.mutex.Lock()
+		h.taskCache[tenantTaskKey(tenantId, taskId)] = TaskCachedStatus{
+			Status:       status,
+			ErrorMessage: "no bot available to handle the task",
+			TenantID:     tenantId,
+			Timestamp:    time.Now(),
+		}
+		h.mutex.Unlock()
 		return "", fmt.Errorf("no bot available to handle the task")
 	}
 
+	executionID := newUUID()
+	route := taskRoute{
+		ClientID:        bot.ID,
+		TenantID:        tenantId,
+		BotName:         bot.Name,
+		ExecutionID:     executionID,
+		LegacyEventName: legacyEmailEventName(payload),
+	}
 	bot.Inflight++
-	h.taskBots[taskId] = bot.ID
+	h.taskRoutes[tenantTaskKey(tenantId, taskId)] = route
 	h.mutex.Unlock()
 
 	dispatchMsg := map[string]interface{}{
 		"event": "task-dispatch",
 		"data": map[string]interface{}{
-			"taskId":     taskId,
-			"module":     module,
-			"type":       taskType,
-			"maxRetries": 0,
-			"payload":    payload,
+			"taskId":      taskId,
+			"executionId": executionID,
+			"module":      module,
+			"type":        taskType,
+			"maxRetries":  0,
+			"payload":     payload,
 		},
 	}
 
 	bytes, err := json.Marshal(dispatchMsg)
 	if err != nil {
+		h.rollbackDispatch(taskId, route)
 		return "", err
+	}
+	if h.ledger != nil {
+		if err := h.ledger.assign(ctx, taskId, route); err != nil {
+			h.rollbackDispatch(taskId, route)
+			return "", fmt.Errorf("persist task assignment: %w", err)
+		}
 	}
 
 	select {
 	case bot.Send <- bytes:
 		return bot.ID, nil
 	default:
+		h.rollbackDispatch(taskId, route)
+		if h.ledger != nil {
+			if err := h.ledger.deleteAssignment(ctx, taskId, executionID); err != nil {
+				slog.Error("failed to roll back persisted task assignment", "task_id", taskId, "execution_id", executionID, "err", err)
+			}
+		}
 		return "", fmt.Errorf("failed to write to bot send channel")
+	}
+}
+
+func (h *Hub) rollbackDispatch(taskID string, route taskRoute) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	key := tenantTaskKey(route.TenantID, taskID)
+	current, ok := h.taskRoutes[key]
+	if !ok || current.ExecutionID != route.ExecutionID {
+		return
+	}
+	delete(h.taskRoutes, key)
+	if bot := h.clients[route.ClientID]; bot != nil && bot.Inflight > 0 {
+		bot.Inflight--
 	}
 }
 
@@ -334,144 +453,42 @@ func (h *Hub) getAvailableBot(tenantId string) *Client {
 
 // handleIncomingEvent routes parsed WS frames from clients to appropriate handlers
 func (h *Hub) handleIncomingEvent(client *Client, msg IncomingWSMessage) {
+	if !incomingEventAllowed(client.ConnectionType, msg.Event) {
+		h.sendProtocolError(client, msg.Event, "event is not allowed for authenticated connection type")
+		return
+	}
+
 	switch msg.Event {
 	case "task-accept":
-		var data struct {
-			TaskID string `json:"taskId"`
-		}
-		if err := json.Unmarshal(msg.Data, &data); err != nil {
-			slog.Error("failed to unmarshal task-accept data", "client_name", client.Name, "err", err)
-			return
-		}
-		slog.Info("task-accept received", "client_name", client.Name, "taskId", data.TaskID)
-		h.handleTaskAccepted(client, data.TaskID)
+		h.handleTaskAcceptedEvent(client, msg.Data)
 
 	case "task-reject":
-		var data struct {
-			TaskID  string `json:"taskId"`
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal(msg.Data, &data); err != nil {
-			slog.Error("failed to unmarshal task-reject data", "client_name", client.Name, "err", err)
-			return
-		}
-		slog.Warn("task-reject received", "client_name", client.Name, "taskId", data.TaskID, "message", data.Message)
-		h.handleTaskRejected(client, data.TaskID, data.Message)
+		h.handleTaskRejectedEvent(client, msg.Data)
 
 	case "task-done":
-		var data struct {
-			TaskID  string `json:"taskId"`
-			Status  string `json:"status"`
-			Message string `json:"message"`
-		}
-		if err := json.Unmarshal(msg.Data, &data); err != nil {
-			slog.Error("failed to unmarshal task-done data", "client_name", client.Name, "err", err)
-			return
-		}
-		slog.Info("task-done received", "client_name", client.Name, "taskId", data.TaskID, "status", data.Status, "message", data.Message)
-		h.handleTaskDone(client, data.TaskID, data.Status, data.Message)
+		h.handleTaskDoneEvent(client, msg.Data)
 
 	case "subscribe-event":
-		var data struct {
-			EventName string `json:"eventName"`
-			RequestID string `json:"requestId"`
-		}
-		if err := json.Unmarshal(msg.Data, &data); err != nil {
-			return
-		}
-		if data.EventName == "" {
-			ackPayload := map[string]interface{}{
-				"event": "subscribe-event-ack",
-				"data": map[string]interface{}{
-					"requestId": data.RequestID,
-					"status":    "error",
-					"message":   "eventName in body required",
-				},
-			}
-			bytes, _ := json.Marshal(ackPayload)
-			select {
-			case client.Send <- bytes:
-			default:
-			}
-			return
-		}
-		if strings.Contains(data.EventName, ":connection-") && !strings.HasPrefix(data.EventName, client.TenantID+":") {
-			ackPayload := map[string]interface{}{
-				"event": "subscribe-event-ack",
-				"data": map[string]interface{}{
-					"requestId": data.RequestID,
-					"status":    "error",
-					"message":   "event does not belong to authenticated tenant",
-				},
-			}
-			bytes, _ := json.Marshal(ackPayload)
-			select {
-			case client.Send <- bytes:
-			default:
-			}
-			return
-		}
-		h.subscribe(client, data.EventName)
-
-		ackPayload := map[string]interface{}{
-			"event": "subscribe-event-ack",
-			"data": map[string]interface{}{
-				"eventName": data.EventName,
-				"requestId": data.RequestID,
-				"status":    "success",
-			},
-		}
-		bytes, _ := json.Marshal(ackPayload)
-		select {
-		case client.Send <- bytes:
-		default:
-		}
+		h.handleSubscribeEvent(client, msg.Data)
 
 	case "unsubscribe-event":
-		var data struct {
-			EventName string `json:"eventName"`
-			RequestID string `json:"requestId"`
-		}
-		if err := json.Unmarshal(msg.Data, &data); err != nil {
-			return
-		}
-		if data.EventName == "" {
-			ackPayload := map[string]interface{}{
-				"event": "unsubscribe-event-ack",
-				"data": map[string]interface{}{
-					"requestId": data.RequestID,
-					"status":    "error",
-					"message":   "eventName in body required",
-				},
-			}
-			bytes, _ := json.Marshal(ackPayload)
-			select {
-			case client.Send <- bytes:
-			default:
-			}
-			return
-		}
-		h.unsubscribe(client, data.EventName)
+		h.handleUnsubscribeEvent(client, msg.Data, "unsubscribe-event-ack")
 
-		ackPayload := map[string]interface{}{
-			"event": "unsubscribe-event-ack",
-			"data": map[string]interface{}{
-				"eventName": data.EventName,
-				"requestId": data.RequestID,
-				"status":    "success",
-			},
-		}
-		bytes, _ := json.Marshal(ackPayload)
-		select {
-		case client.Send <- bytes:
-		default:
-		}
+	case "subscribe-email-context":
+		h.handleSubscribeEmailContext(client, msg.Data)
+
+	case "unsubscribe-email-context":
+		h.handleUnsubscribeEvent(client, msg.Data, "unsubscribe-email-context-ack")
 
 	case "bot:status-change":
 		var data struct {
 			Status string `json:"status"`
 		}
 		if err := json.Unmarshal(msg.Data, &data); err != nil {
+			return
+		}
+		if data.Status != "ACTIVE" && data.Status != "STANDBY" {
+			h.sendProtocolError(client, msg.Event, "status must be ACTIVE or STANDBY")
 			return
 		}
 		h.mutex.Lock()
@@ -488,12 +505,22 @@ func (h *Hub) handleIncomingEvent(client *Client, msg IncomingWSMessage) {
 	case "bot:config-response", "bot:config-sync":
 		channel := fmt.Sprintf("bot:config:%s:%s", client.TenantID, client.Name)
 		h.BroadcastEvent(channel, msg.Data)
+		if msg.Event == "bot:config-response" {
+			h.routeBotResponse(client, msg.Data)
+		}
+
+	case "bot:config-update-result":
+		h.routeBotResponse(client, msg.Data)
 
 	case "command:log", "command:input-request":
 		var data struct {
 			CommandID string `json:"commandId"`
 		}
 		if err := json.Unmarshal(msg.Data, &data); err != nil {
+			return
+		}
+		if _, err := h.authorizeTaskSender(client, data.CommandID, ""); err != nil {
+			h.sendProtocolError(client, msg.Event, err.Error())
 			return
 		}
 		h.BroadcastEvent("command:status:"+data.CommandID, msg.Data)
@@ -505,12 +532,13 @@ func (h *Hub) handleIncomingEvent(client *Client, msg IncomingWSMessage) {
 		if err := json.Unmarshal(msg.Data, &data); err != nil {
 			return
 		}
-		h.mutex.RLock()
-		botID, exists := h.taskBots[data.CommandID]
-		var bot *Client
-		if exists {
-			bot = h.clients[botID]
+		route, err := h.resolveTaskRoute(client, data.CommandID, "", false)
+		if err != nil {
+			h.sendProtocolError(client, msg.Event, err.Error())
+			return
 		}
+		h.mutex.RLock()
+		bot := h.clients[route.ClientID]
 		h.mutex.RUnlock()
 
 		if bot != nil {
@@ -525,7 +553,8 @@ func (h *Hub) handleIncomingEvent(client *Client, msg IncomingWSMessage) {
 
 	case "bot:config-request", "bot:config-update", "bot:standby", "bot:resume", "bot:restart":
 		var data struct {
-			BotName string `json:"botName"`
+			BotName   string `json:"botName"`
+			RequestID string `json:"requestId"`
 		}
 		if err := json.Unmarshal(msg.Data, &data); err != nil {
 			slog.Error("failed to unmarshal bot control payload", "err", err, "raw", string(msg.Data))
@@ -550,198 +579,36 @@ func (h *Hub) handleIncomingEvent(client *Client, msg IncomingWSMessage) {
 			slog.Info("forwarding control event to bot", "event", msg.Event, "botName", data.BotName)
 			rawMsg, err := json.Marshal(msg)
 			if err == nil {
+				tracksResponse := msg.Event == "bot:config-request" || msg.Event == "bot:config-update"
+				request := pendingBotRequest{
+					RequesterID: client.ID,
+					RequestID:   data.RequestID,
+					Event:       msg.Event,
+					BotName:     data.BotName,
+					CreatedAt:   time.Now(),
+				}
+				if tracksResponse {
+					h.addPendingBotRequest(bot.ID, request)
+				}
 				select {
 				case bot.Send <- rawMsg:
 					slog.Info("sent control event bytes to bot", "event", msg.Event, "botName", data.BotName)
 				default:
+					if tracksResponse {
+						h.removePendingBotRequest(bot.ID, request)
+					}
 					slog.Error("bot send buffer full", "botName", data.BotName)
+					h.sendBotRequestResult(client, msg.Event, data.BotName, data.RequestID, "error", "bot send buffer full", nil)
 				}
 			}
 		} else {
 			slog.Warn("bot not found for control event", "event", msg.Event, "botName", data.BotName, "availableBots", connectedBotNames)
+			h.sendBotRequestResult(client, msg.Event, data.BotName, data.RequestID, "error", "bot is not connected", nil)
 		}
+
+	case "bot:restart-ack":
+		// The acknowledgement is accepted for compatibility; restart is already fire-and-forget.
 	}
-}
-
-func (h *Hub) sendError(client *Client, event string, message string) {
-	payload := map[string]interface{}{
-		"event": event,
-		"data": map[string]string{
-			"message": message,
-		},
-	}
-	bytes, _ := json.Marshal(payload)
-	select {
-	case client.Send <- bytes:
-	default:
-	}
-}
-
-func (h *Hub) subscribe(client *Client, eventName string) {
-	h.mutex.Lock()
-	defer h.mutex.Unlock()
-
-	subs := h.events[eventName]
-	if subs == nil {
-		subs = make(map[string]*Client)
-		h.events[eventName] = subs
-	}
-	subs[client.ID] = client
-	slog.Info("client subscribed to event", "client_id", client.ID, "event", eventName)
-
-	if strings.HasPrefix(eventName, "command:status:") {
-		taskId := strings.TrimPrefix(eventName, "command:status:")
-		if cached, exists := h.taskCache[taskId]; exists {
-			slog.Info("found cached task status, replaying to client", "client_id", client.ID, "taskId", taskId, "status", cached.Status)
-			payload := map[string]interface{}{
-				"event":         "task-done",
-				"taskId":        taskId,
-				"status":        cached.Status,
-				"error_message": cached.ErrorMessage,
-			}
-			msg := map[string]interface{}{
-				"event": "event",
-				"data": map[string]interface{}{
-					"eventName": eventName,
-					"payload":   payload,
-				},
-			}
-			bytes, err := json.Marshal(msg)
-			if err == nil {
-				select {
-				case client.Send <- bytes:
-				default:
-					slog.Warn("failed to send cached status to client, send buffer full", "client_id", client.ID)
-				}
-			}
-		}
-	}
-}
-
-func (h *Hub) unsubscribe(client *Client, eventName string) {
-	h.mutex.Lock()
-	defer h.mutex.Unlock()
-
-	subs := h.events[eventName]
-	if subs != nil {
-		delete(subs, client.ID)
-		if len(subs) == 0 {
-			delete(h.events, eventName)
-		}
-	}
-	slog.Debug("client unsubscribed from event", "client_id", client.ID, "event", eventName)
-}
-
-func (h *Hub) handleTaskAccepted(client *Client, taskId string) {
-	h.mutex.Lock()
-	h.taskBots[taskId] = client.ID
-	h.mutex.Unlock()
-
-	isDbTask := regexp.MustCompile(`^\d+$`).MatchString(taskId)
-	if isDbTask {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), h.dbTimeout)
-			defer cancel()
-			_, err := h.dbPool.Exec(ctx,
-				"UPDATE master.task_queue SET status = 'DISPATCHED', updated_at = NOW() WHERE id = $1",
-				taskId,
-			)
-			if err != nil {
-				slog.Error("failed to update task queue to DISPATCHED", "task_id", taskId, "err", err)
-			}
-		}()
-	}
-
-	h.BroadcastEvent("task:status:"+taskId, map[string]interface{}{
-		"taskId": taskId,
-		"status": "DISPATCHED",
-	})
-}
-
-func (h *Hub) handleTaskRejected(client *Client, taskId string, message string) {
-	h.mutex.Lock()
-	client.Inflight--
-	if client.Inflight < 0 {
-		client.Inflight = 0
-	}
-	delete(h.taskBots, taskId)
-	h.taskCache[taskId] = TaskCachedStatus{
-		Status:       "FAILED",
-		ErrorMessage: message,
-		Timestamp:    time.Now(),
-	}
-	h.mutex.Unlock()
-
-	isDbTask := regexp.MustCompile(`^\d+$`).MatchString(taskId)
-	if isDbTask {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), h.dbTimeout)
-			defer cancel()
-			_, err := h.dbPool.Exec(ctx,
-				"UPDATE master.task_queue SET status = 'FAILED', error_message = $1, updated_at = NOW() WHERE id = $2",
-				message, taskId,
-			)
-			if err != nil {
-				slog.Error("failed to update task queue to FAILED on reject", "task_id", taskId, "err", err)
-			}
-		}()
-	}
-
-	h.BroadcastEvent("task:status:"+taskId, map[string]interface{}{
-		"taskId":        taskId,
-		"status":        "FAILED",
-		"error_message": message,
-	})
-
-	h.BroadcastEvent("command:status:"+taskId, map[string]interface{}{
-		"event":         "task-done",
-		"taskId":        taskId,
-		"status":        "FAILED",
-		"error_message": message,
-	})
-}
-
-func (h *Hub) handleTaskDone(client *Client, taskId string, status string, message string) {
-	h.mutex.Lock()
-	client.Inflight--
-	if client.Inflight < 0 {
-		client.Inflight = 0
-	}
-	delete(h.taskBots, taskId)
-	h.taskCache[taskId] = TaskCachedStatus{
-		Status:       status,
-		ErrorMessage: message,
-		Timestamp:    time.Now(),
-	}
-	h.mutex.Unlock()
-
-	isDbTask := regexp.MustCompile(`^\d+$`).MatchString(taskId)
-	if isDbTask {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), h.dbTimeout)
-			defer cancel()
-			_, err := h.dbPool.Exec(ctx,
-				"UPDATE master.task_queue SET status = $1, error_message = $2, updated_at = NOW() WHERE id = $3",
-				status, message, taskId,
-			)
-			if err != nil {
-				slog.Error("failed to update task queue on done", "task_id", taskId, "err", err)
-			}
-		}()
-	}
-
-	h.BroadcastEvent("task:status:"+taskId, map[string]interface{}{
-		"taskId":        taskId,
-		"status":        status,
-		"error_message": message,
-	})
-
-	h.BroadcastEvent("command:status:"+taskId, map[string]interface{}{
-		"event":         "task-done",
-		"taskId":        taskId,
-		"status":        status,
-		"error_message": message,
-	})
 }
 
 type BotInfo struct {

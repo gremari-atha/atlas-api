@@ -46,6 +46,7 @@ type SubsEndDisableAccountPayload struct {
 type NetflixResetPasswordPayload struct {
 	AccountID int64  `json:"accountId,string"`
 	Email     string `json:"email"`
+	Password  string `json:"password,omitempty"`
 }
 
 // EmailDisconnectPayload data details

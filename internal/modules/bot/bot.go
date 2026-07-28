@@ -223,6 +223,16 @@ func (h *BotHandler) GetLog(w http.ResponseWriter, r *http.Request) {
 	}
 
 	offset := (page - 1) * limit
+	var total int64
+	if err := h.dbPool.QueryRow(
+		r.Context(),
+		"SELECT COUNT(*) FROM master.botlog_ts WHERE tenant_id = $1 AND bot_name = $2",
+		uCtx.TenantID, botName,
+	).Scan(&total); err != nil {
+		slog.Error("failed to count bot logs", "bot", botName, "tenant", uCtx.TenantID, "err", err)
+		response.Error(w, http.StatusInternalServerError, "failed to count logs", err)
+		return
+	}
 
 	rows, err := h.dbPool.Query(
 		r.Context(),
@@ -237,11 +247,11 @@ func (h *BotHandler) GetLog(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	type LogRow struct {
-		ID        int64     `json:"id"`
-		BotName   string    `json:"botName"`
+		ID        int64     `json:"id,string"`
+		BotName   string    `json:"bot_name"`
 		Level     string    `json:"level"`
 		Message   string    `json:"message"`
-		CreatedAt time.Time `json:"createdAt"`
+		CreatedAt time.Time `json:"created_at"`
 	}
 
 	var logs []LogRow
@@ -255,14 +265,13 @@ func (h *BotHandler) GetLog(w http.ResponseWriter, r *http.Request) {
 		}
 		logs = append(logs, l)
 	}
+	if err := rows.Err(); err != nil {
+		slog.Error("failed while iterating bot logs", "bot", botName, "tenant", uCtx.TenantID, "err", err)
+		response.Error(w, http.StatusInternalServerError, "failed to read logs", err)
+		return
+	}
 
-	response.JSON(w, http.StatusOK, map[string]interface{}{
-		"data": logs,
-		"meta": map[string]int{
-			"page":  page,
-			"limit": limit,
-		},
-	})
+	response.JSON(w, http.StatusOK, response.NewPaginationResponse(logs, total, page, limit))
 }
 
 func (h *BotHandler) GetAPIKey(w http.ResponseWriter, r *http.Request) {

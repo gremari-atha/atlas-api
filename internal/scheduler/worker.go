@@ -164,19 +164,21 @@ func (w *WorkerServer) HandleNetflixResetPassword(ctx context.Context, t *asynq.
 
 	// 1. Verify that account exists and joins email matches
 	query := fmt.Sprintf(`
-		SELECT a.id 
+		SELECT a.id, a.account_password
 		FROM "%s".account a
 		JOIN "%s".email e ON a.email_id = e.id
 		WHERE a.id = $1 AND e.email = $2
 	`, payload.TenantID, payload.TenantID)
 
 	var id int64
-	err := w.dbPool.QueryRow(ctx, query, payload.Data.AccountID, payload.Data.Email).Scan(&id)
+	var password string
+	err := w.dbPool.QueryRow(ctx, query, payload.Data.AccountID, payload.Data.Email).Scan(&id, &password)
 	if err != nil {
 		errMsg := fmt.Sprintf("[%s] Reset Password Netflix dispatch failed for accountId: %d, email: %s. Account or Email not found", payload.TenantID, payload.Data.AccountID, payload.Data.Email)
 		w.logIssue(ctx, payload.TenantID, errMsg)
 		return fmt.Errorf("account not found: %w", err)
 	}
+	payload.Data.Password = password
 
 	// 2. Dispatch task via WebSocket Connection Hub
 	_, err = w.wsHub.DispatchTask(ctx, payload.TaskID, payload.TenantID, "netflix", "resetPassword", payload.Data)

@@ -1,0 +1,1 @@
+ALTER TABLE email_subject DROP CONSTRAINT IF EXISTS email_subject_event_context_required;

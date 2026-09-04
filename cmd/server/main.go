@@ -16,12 +16,14 @@ import (
 	"atlas-api/internal/redisrelay"
 	"atlas-api/internal/response"
 	"atlas-api/internal/scheduler"
+	"atlas-api/internal/security"
 	"atlas-api/internal/websocket"
 
 	"atlas-api/internal/modules/account"
 	"atlas-api/internal/modules/bot"
 	"atlas-api/internal/modules/email"
 	"atlas-api/internal/modules/emailforward"
+	"atlas-api/internal/modules/otp"
 	"atlas-api/internal/modules/product"
 	"atlas-api/internal/modules/statistic"
 	"atlas-api/internal/modules/tenant"
@@ -58,6 +60,12 @@ func main() {
 	// Create root context with cancel for graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	otpCrypto, err := security.NewOTPCrypto(os.Getenv("OTP_ENCRYPTION_KEY"))
+	if err != nil {
+		slog.Error("failed to initialize OTP encryption", "err", err)
+		os.Exit(1)
+	}
 
 	// 3. Initialize TimescaleDB pool connection
 	dbPool, err := database.InitPostgres(ctx)
@@ -165,6 +173,9 @@ func main() {
 
 	productHandler := product.NewProductHandler(dbPool)
 	productHandler.RegisterRoutes(r, auth)
+
+	otpHandler := otp.NewHandler(dbPool, redisClient, otpCrypto)
+	otpHandler.RegisterRoutes(r, auth)
 
 	transactionHandler := transaction.NewTransactionHandler(dbPool, redisClient)
 	transactionHandler.RegisterRoutes(r, auth)

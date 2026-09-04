@@ -146,6 +146,22 @@ type ProductHandler struct {
 	dbPool *pgxpool.Pool
 }
 
+func productOrderByClause(orderBy, orderDirection, prefix string) string {
+	dir := "ASC"
+	if strings.ToUpper(orderDirection) == "DESC" {
+		dir = "DESC"
+	}
+
+	switch orderBy {
+	case "name":
+		return fmt.Sprintf("%sname %s, %sid %s", prefix, dir, prefix, dir)
+	case "created_at":
+		return fmt.Sprintf("%screated_at %s, %sid %s", prefix, dir, prefix, dir)
+	default:
+		return fmt.Sprintf("%screated_at DESC, %sid DESC", prefix, prefix)
+	}
+}
+
 func NewProductHandler(dbPool *pgxpool.Pool) *ProductHandler {
 	return &ProductHandler{dbPool: dbPool}
 }
@@ -211,17 +227,7 @@ func (h *ProductHandler) FindAllProducts(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Dynamic sorting construction
-	orderByClause := "name ASC"
-	orderBy := r.URL.Query().Get("order_by")
-	orderDir := r.URL.Query().Get("order_direction")
-	if orderBy == "name" {
-		dir := "ASC"
-		if strings.ToUpper(orderDir) == "DESC" {
-			dir = "DESC"
-		}
-		orderByClause = fmt.Sprintf("name %s", dir)
-	}
+	orderByClause := productOrderByClause(r.URL.Query().Get("order_by"), r.URL.Query().Get("order_direction"), "")
 
 	selectQuery := fmt.Sprintf(`
 		SELECT id, name, created_at, updated_at 
@@ -756,17 +762,7 @@ func (h *ProductHandler) FindAllPlatformProducts(w http.ResponseWriter, r *http.
 		return
 	}
 
-	// Dynamic sorting construction
-	orderByClause := "pp.name ASC"
-	orderBy := q.Get("order_by")
-	orderDir := q.Get("order_direction")
-	if orderBy == "name" {
-		dir := "ASC"
-		if strings.ToUpper(orderDir) == "DESC" {
-			dir = "DESC"
-		}
-		orderByClause = fmt.Sprintf("pp.name %s", dir)
-	}
+	orderByClause := productOrderByClause(q.Get("order_by"), q.Get("order_direction"), "pp.")
 
 	selectQuery := fmt.Sprintf(`
 		SELECT pp.id, pp.platform, pp.name, pp.variant, pp.product_variant_id, pp.created_at, pp.updated_at,

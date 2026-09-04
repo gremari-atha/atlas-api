@@ -61,24 +61,29 @@ func (w *WorkerServer) Shutdown() {
 }
 
 // updateTaskStatus updates the status of a scheduled task in the master database queue
-func (w *WorkerServer) updateTaskStatus(ctx context.Context, taskIDStr string, status string, errMsg string) {
+func (w *WorkerServer) updateTaskStatus(ctx context.Context, taskIDStr string, status string, errMsg string) error {
 	if taskIDStr == "" {
-		return
+		return nil
 	}
 	taskID, err := strconv.ParseInt(taskIDStr, 10, 64)
 	if err != nil {
 		slog.Error("failed to parse task ID for status update", "task_id", taskIDStr, "err", err)
-		return
+		return err
 	}
 
-	_, err = w.dbPool.Exec(ctx, `
+	result, err := w.dbPool.Exec(ctx, `
 		UPDATE master.task_queue 
 		SET status = $1, error_message = $2, updated_at = NOW() 
 		WHERE id = $3
 	`, status, errMsg, taskID)
 	if err != nil {
 		slog.Error("failed to update task status in task_queue", "task_id", taskID, "status", status, "err", err)
+		return err
 	}
+	if result.RowsAffected() == 0 {
+		return fmt.Errorf("task ledger %d not found", taskID)
+	}
+	return nil
 }
 
 // HandleUnfreezeAccount updates account to clear freeze timestamp
@@ -94,35 +99,25 @@ func (w *WorkerServer) HandleUnfreezeAccount(ctx context.Context, t *asynq.Task)
 	query := fmt.Sprintf(`UPDATE "%s".account SET freeze_until = NULL, updated_at = NOW() WHERE id = $1`, payload.TenantID)
 	_, err := w.dbPool.Exec(ctx, query, payload.Data.AccountID)
 	if err != nil {
-		w.updateTaskStatus(ctx, payload.TaskID, "FAILED", err.Error())
+		_ = w.updateTaskStatus(ctx, payload.TaskID, "FAILED", err.Error())
 		return fmt.Errorf("failed to execute unfreeze account: %w", err)
 	}
 
-	w.updateTaskStatus(ctx, payload.TaskID, "COMPLETED", "")
-	return nil
+	return w.updateTaskStatus(ctx, payload.TaskID, "COMPLETED", "")
 }
 
-// HandleAccountSubsEndNotify writes a REMINDER level syslog entry
+// HandleAccountSubsEndNotify terminally fails queued legacy reminder tasks.
 func (w *WorkerServer) HandleAccountSubsEndNotify(ctx context.Context, t *asynq.Task) error {
 	var payload BasePayload[AccountSubsEndNotifyPayload]
 	if err := json.Unmarshal(t.Payload(), &payload); err != nil {
 		return fmt.Errorf("failed to unmarshal payload: %w", err)
 	}
 
-	slog.Info("processing accountSubsEndNotify task", "tenant_id", payload.TenantID)
-
-	// Write log into master.syslog_ts hypertable
-	query := `
-		INSERT INTO master.syslog_ts (level, context, message, tenant_id, created_at)
-		VALUES ('REMINDER', 'AccountSubsEnd', $1, $2, NOW())
-	`
-	_, err := w.dbPool.Exec(ctx, query, payload.Data.Message, payload.TenantID)
-	if err != nil {
-		w.updateTaskStatus(ctx, payload.TaskID, "FAILED", err.Error())
-		return fmt.Errorf("failed to write subs end reminder log to syslog: %w", err)
+	const reason = "notification system is not implemented"
+	slog.Warn("account subscription reminder is unavailable", "tenant_id", payload.TenantID, "task_id", payload.TaskID, "reason", reason)
+	if err := w.updateTaskStatus(ctx, payload.TaskID, "FAILED", reason); err != nil {
+		slog.Error("failed to record terminal reminder status", "task_id", payload.TaskID, "err", err)
 	}
-
-	w.updateTaskStatus(ctx, payload.TaskID, "COMPLETED", "")
 	return nil
 }
 
@@ -139,12 +134,11 @@ func (w *WorkerServer) HandleSubsEndDisable(ctx context.Context, t *asynq.Task) 
 	query := fmt.Sprintf(`UPDATE "%s".account SET status = 'disable', updated_at = NOW() WHERE id = $1`, payload.TenantID)
 	_, err := w.dbPool.Exec(ctx, query, payload.Data.AccountID)
 	if err != nil {
-		w.updateTaskStatus(ctx, payload.TaskID, "FAILED", err.Error())
+		_ = w.updateTaskStatus(ctx, payload.TaskID, "FAILED", err.Error())
 		return fmt.Errorf("failed to execute disable account: %w", err)
 	}
 
-	w.updateTaskStatus(ctx, payload.TaskID, "COMPLETED", "")
-	return nil
+	return w.updateTaskStatus(ctx, payload.TaskID, "COMPLETED", "")
 }
 
 // HandleNetflixResetPassword validates account/email, and triggers bot dispatch via WebSocket Hub
@@ -158,7 +152,7 @@ func (w *WorkerServer) HandleNetflixResetPassword(ctx context.Context, t *asynq.
 
 	if payload.Data.AccountID == 0 || payload.Data.Email == "" {
 		errMsg := fmt.Sprintf("Skip dispatch NETFLIX_RESET_PASSWORD task %s: missing required payload field(s)", payload.TaskID)
-		w.logIssue(ctx, payload.TenantID, errMsg)
+		w.logIssue(payload.TenantID, errMsg)
 		return nil // Return nil so task is not retried due to validation error
 	}
 
@@ -175,7 +169,7 @@ func (w *WorkerServer) HandleNetflixResetPassword(ctx context.Context, t *asynq.
 	err := w.dbPool.QueryRow(ctx, query, payload.Data.AccountID, payload.Data.Email).Scan(&id, &password)
 	if err != nil {
 		errMsg := fmt.Sprintf("[%s] Reset Password Netflix dispatch failed for accountId: %d, email: %s. Account or Email not found", payload.TenantID, payload.Data.AccountID, payload.Data.Email)
-		w.logIssue(ctx, payload.TenantID, errMsg)
+		w.logIssue(payload.TenantID, errMsg)
 		return fmt.Errorf("account not found: %w", err)
 	}
 	payload.Data.Password = password
@@ -184,21 +178,13 @@ func (w *WorkerServer) HandleNetflixResetPassword(ctx context.Context, t *asynq.
 	_, err = w.wsHub.DispatchTask(ctx, payload.TaskID, payload.TenantID, "netflix", "resetPassword", payload.Data)
 	if err != nil {
 		errMsg := fmt.Sprintf("[%s] Reset Password Netflix dispatch failed for accountId: %d, email: %s. %s", payload.TenantID, payload.Data.AccountID, payload.Data.Email, err.Error())
-		w.logIssue(ctx, payload.TenantID, errMsg)
+		w.logIssue(payload.TenantID, errMsg)
 		return err
 	}
 
 	return nil
 }
 
-func (w *WorkerServer) logIssue(ctx context.Context, tenantID string, message string) {
+func (w *WorkerServer) logIssue(tenantID string, message string) {
 	slog.Error("netflix reset password issue", "tenant_id", tenantID, "message", message)
-	query := `
-		INSERT INTO master.syslog_ts (level, context, message, tenant_id, created_at)
-		VALUES ('ERROR', 'TaskProcessorNetflixResetPassword', $1, $2, NOW())
-	`
-	_, err := w.dbPool.Exec(ctx, query, message, tenantID)
-	if err != nil {
-		slog.Error("failed to write netflix dispatch error to database", "err", err)
-	}
 }

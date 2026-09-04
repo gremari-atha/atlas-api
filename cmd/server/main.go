@@ -22,7 +22,6 @@ import (
 	"atlas-api/internal/modules/bot"
 	"atlas-api/internal/modules/email"
 	"atlas-api/internal/modules/emailforward"
-	"atlas-api/internal/modules/logger"
 	"atlas-api/internal/modules/product"
 	"atlas-api/internal/modules/statistic"
 	"atlas-api/internal/modules/tenant"
@@ -169,9 +168,6 @@ func main() {
 
 	transactionHandler := transaction.NewTransactionHandler(dbPool, redisClient)
 	transactionHandler.RegisterRoutes(r, auth)
-
-	loggerHandler := logger.NewLoggerHandler(dbPool)
-	loggerHandler.RegisterRoutes(r, auth)
 
 	statisticHandler := statistic.NewStatisticHandler(dbPool)
 	statisticHandler.RegisterRoutes(r, auth)

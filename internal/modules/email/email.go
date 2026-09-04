@@ -87,6 +87,22 @@ type EmailHandler struct {
 	emailaggClient *scheduler.Client
 }
 
+func emailOrderByClause(orderBy, orderDirection string) string {
+	dir := "ASC"
+	if strings.ToUpper(orderDirection) == "DESC" {
+		dir = "DESC"
+	}
+
+	switch orderBy {
+	case "email":
+		return fmt.Sprintf("e.email %s, e.id %s", dir, dir)
+	case "created_at":
+		return fmt.Sprintf("e.created_at %s, e.id %s", dir, dir)
+	default:
+		return "e.created_at DESC, e.id DESC"
+	}
+}
+
 func NewEmailHandler(dbPool *pgxpool.Pool, redisClient *redis.Client, emailaggClient *scheduler.Client) *EmailHandler {
 	return &EmailHandler{
 		dbPool:         dbPool,
@@ -161,17 +177,7 @@ func (h *EmailHandler) FindAllEmails(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Dynamic sorting construction
-	orderByClause := "e.email ASC"
-	orderBy := r.URL.Query().Get("order_by")
-	orderDir := r.URL.Query().Get("order_direction")
-	if orderBy == "email" {
-		dir := "ASC"
-		if strings.ToUpper(orderDir) == "DESC" {
-			dir = "DESC"
-		}
-		orderByClause = fmt.Sprintf("e.email %s", dir)
-	}
+	orderByClause := emailOrderByClause(r.URL.Query().Get("order_by"), r.URL.Query().Get("order_direction"))
 
 	selectQuery := fmt.Sprintf(`
 		SELECT e.id, e.email, e.password, e.created_at, e.updated_at,

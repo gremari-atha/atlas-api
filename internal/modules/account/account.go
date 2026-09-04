@@ -1090,22 +1090,16 @@ func (h *AccountHandler) Remove(w http.ResponseWriter, r *http.Request) {
 func (h *AccountHandler) CountStatusAccount(w http.ResponseWriter, r *http.Request) {
 	uCtx, _ := middleware.GetUserContext(r.Context())
 	tenantID := uCtx.TenantID
-	variantFilter := r.URL.Query().Get("product_variant_id")
+	filterSQL, filterArgs := accountCountFilter(r.URL.Query().Get("product_id"), r.URL.Query().Get("product_variant_id"), tenantID)
 
 	// Query 1: disabled/frozen count
 	disabledQuery := fmt.Sprintf(`
-		SELECT COUNT(*) FROM "%s".account
-		WHERE status = 'disable' OR freeze_until IS NOT NULL
-	`, tenantID)
-	var disabledArgs []interface{}
-	if variantFilter != "" {
-		vID, _ := strconv.ParseInt(variantFilter, 10, 64)
-		disabledQuery += " AND product_variant_id = $1"
-		disabledArgs = append(disabledArgs, vID)
-	}
+		SELECT COUNT(*) FROM "%s".account a
+		WHERE (a.status = 'disable' OR a.freeze_until IS NOT NULL) %s
+	`, tenantID, filterSQL)
 
 	var disabledCount int64
-	err := h.dbPool.QueryRow(r.Context(), disabledQuery, disabledArgs...).Scan(&disabledCount)
+	err := h.dbPool.QueryRow(r.Context(), disabledQuery, filterArgs...).Scan(&disabledCount)
 	if err != nil {
 		slog.Error("failed counting disabled accounts", "err", err)
 		response.Error(w, http.StatusInternalServerError, "database count failed", err)
@@ -1114,18 +1108,12 @@ func (h *AccountHandler) CountStatusAccount(w http.ResponseWriter, r *http.Reque
 
 	// Query 2: expiring today count
 	expiringQuery := fmt.Sprintf(`
-		SELECT COUNT(*) FROM "%s".account
-		WHERE (batch_end_date AT TIME ZONE 'Asia/Jakarta')::date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date
-	`, tenantID)
-	var expiringArgs []interface{}
-	if variantFilter != "" {
-		vID, _ := strconv.ParseInt(variantFilter, 10, 64)
-		expiringQuery += " AND product_variant_id = $1"
-		expiringArgs = append(expiringArgs, vID)
-	}
+		SELECT COUNT(*) FROM "%s".account a
+		WHERE (a.batch_end_date AT TIME ZONE 'Asia/Jakarta')::date = (NOW() AT TIME ZONE 'Asia/Jakarta')::date %s
+	`, tenantID, filterSQL)
 
 	var expiringCount int64
-	err = h.dbPool.QueryRow(r.Context(), expiringQuery, expiringArgs...).Scan(&expiringCount)
+	err = h.dbPool.QueryRow(r.Context(), expiringQuery, filterArgs...).Scan(&expiringCount)
 	if err != nil {
 		slog.Error("failed counting expiring accounts", "err", err)
 		response.Error(w, http.StatusInternalServerError, "database count failed", err)
@@ -1133,14 +1121,6 @@ func (h *AccountHandler) CountStatusAccount(w http.ResponseWriter, r *http.Reque
 	}
 
 	// Query 3: CTE stats for slots
-	cteFilterSql := ""
-	var cteArgs []interface{}
-	if variantFilter != "" {
-		vID, _ := strconv.ParseInt(variantFilter, 10, 64)
-		cteFilterSql = "AND a.product_variant_id = $1"
-		cteArgs = append(cteArgs, vID)
-	}
-
 	cteQuery := fmt.Sprintf(`
 		WITH
 		user_counts AS (
@@ -1182,10 +1162,10 @@ func (h *AccountHandler) CountStatusAccount(w http.ResponseWriter, r *http.Reque
 			COALESCE((SELECT COUNT(CASE WHEN total_gen_profiles > 0 AND available_gen_profiles = 0 THEN 1 END) FROM account_agg), 0)::int as accounts_full
 		FROM profile_calc
 		WHERE is_account_valid = 1;
-	`, tenantID, tenantID, tenantID, cteFilterSql)
+	`, tenantID, tenantID, tenantID, filterSQL)
 
 	var profilesAvailable, profilesLocked, accountsWithSlots, accountsFull int
-	err = h.dbPool.QueryRow(r.Context(), cteQuery, cteArgs...).Scan(&profilesAvailable, &profilesLocked, &accountsWithSlots, &accountsFull)
+	err = h.dbPool.QueryRow(r.Context(), cteQuery, filterArgs...).Scan(&profilesAvailable, &profilesLocked, &accountsWithSlots, &accountsFull)
 	if err != nil && err != sql.ErrNoRows {
 		slog.Error("failed executing CTE slot stats", "err", err)
 		response.Error(w, http.StatusInternalServerError, "database aggregation failed", err)
@@ -1202,6 +1182,30 @@ func (h *AccountHandler) CountStatusAccount(w http.ResponseWriter, r *http.Reque
 	})
 }
 
+func accountCountFilter(productFilter, variantFilter, tenantID string) (string, []interface{}) {
+	var conditions []string
+	var args []interface{}
+
+	if productFilter != "" {
+		productID, _ := strconv.ParseInt(productFilter, 10, 64)
+		conditions = append(conditions, fmt.Sprintf(`EXISTS (
+			SELECT 1 FROM "%s".product_variant pv
+			WHERE pv.id = a.product_variant_id AND pv.product_id = $%d
+		)`, tenantID, len(args)+1))
+		args = append(args, productID)
+	}
+	if variantFilter != "" {
+		variantID, _ := strconv.ParseInt(variantFilter, 10, 64)
+		conditions = append(conditions, fmt.Sprintf("a.product_variant_id = $%d", len(args)+1))
+		args = append(args, variantID)
+	}
+
+	if len(conditions) == 0 {
+		return "", args
+	}
+	return " AND " + strings.Join(conditions, " AND "), args
+}
+
 // Background scheduler helpers
 func (h *AccountHandler) removeJobsFromTaskQueue(tenantID string, accountID int64, contexts []string) {
 	// 1. Delete from DB
@@ -1216,9 +1220,14 @@ func (h *AccountHandler) registerModifiersToTaskQueue(tenantID string, accountID
 	// First clean old jobs for these contexts to make sure we upsert cleanly
 	var contexts []string
 	for _, m := range modifiers {
-		contexts = append(contexts, m.ModifierID)
+		switch m.ModifierID {
+		case "netflixResetPassword", "subsEndDisableAccount":
+			contexts = append(contexts, m.ModifierID)
+		}
 	}
-	h.removeJobsFromTaskQueue(tenantID, accountID, contexts)
+	if len(contexts) > 0 {
+		h.removeJobsFromTaskQueue(tenantID, accountID, contexts)
+	}
 
 	// Fetch Account email and variant product name for logging/payload context
 	var emailStr, productName string
@@ -1240,39 +1249,6 @@ func (h *AccountHandler) registerModifiersToTaskQueue(tenantID string, accountID
 		var payload interface{}
 
 		switch mod.ModifierID {
-		case "accountSubsEndNotify":
-			// Generate two reminder jobs: D-Day and D-Day minus metadata offsets
-			var meta struct {
-				Dday string `json:"dday"`
-			}
-			_ = json.Unmarshal([]byte(mod.Metadata), &meta)
-			ddayOffset, _ := strconv.Atoi(meta.Dday)
-			if ddayOffset <= 0 {
-				ddayOffset = 3 // default
-			}
-
-			// Job 1: D-Day at 7:00 AM
-			dday := time.Date(expiry.Year(), expiry.Month(), expiry.Day(), 7, 0, 0, 0, expiry.Location())
-			ddayFormatted := expiry.Format("2006-01-02")
-
-			payload1 := scheduler.BasePayload[scheduler.AccountSubsEndNotifyPayload]{
-				TenantID: tenantID,
-				Data: scheduler.AccountSubsEndNotifyPayload{
-					Message: fmt.Sprintf("Langganan (Subscription) akun %s [%s] telah berakhir hari ini %s.\n\nSilahkan lakukan tindakan", emailStr, productName, ddayFormatted),
-				},
-			}
-			h.saveAndEnqueue(tenantID, accountID, "accountSubsEndNotify", scheduler.TypeAccountSubsEndNotify, payload1, dday)
-
-			// Job 2: D-Day minus offset days at 7:00 AM
-			ddayMin := dday.AddDate(0, 0, -ddayOffset)
-			payload2 := scheduler.BasePayload[scheduler.AccountSubsEndNotifyPayload]{
-				TenantID: tenantID,
-				Data: scheduler.AccountSubsEndNotifyPayload{
-					Message: fmt.Sprintf("Langganan (Subscription) akun %s [%s] akan berakhir %d hari lagi pada %s.\n\nSilahkan lakukan tindakan", emailStr, productName, ddayOffset, ddayFormatted),
-				},
-			}
-			h.saveAndEnqueue(tenantID, accountID, "accountSubsEndNotify", scheduler.TypeAccountSubsEndNotify, payload2, ddayMin)
-
 		case "netflixResetPassword":
 			if batchEnd == nil {
 				continue

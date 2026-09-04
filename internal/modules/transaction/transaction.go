@@ -103,6 +103,33 @@ type Expense struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type ExpenseAccountIdentity struct {
+	Email              string `json:"email"`
+	ProductName        string `json:"product_name"`
+	ProductVariantName string `json:"product_variant_name"`
+}
+
+type ExpenseListItem struct {
+	Expense
+	Account *ExpenseAccountIdentity `json:"account"`
+}
+
+func expenseOrderByClause(orderBy, orderDirection string) string {
+	dir := "ASC"
+	if strings.ToUpper(orderDirection) == "DESC" {
+		dir = "DESC"
+	}
+
+	switch orderBy {
+	case "created_at":
+		return fmt.Sprintf("ex.created_at %s, ex.id %s", dir, dir)
+	case "amount":
+		return fmt.Sprintf("ex.amount %s, ex.created_at DESC, ex.id DESC", dir)
+	default:
+		return "ex.created_at DESC, ex.id DESC"
+	}
+}
+
 type EmailSubject struct {
 	ID            int64     `json:"id,string"`
 	Subject       string    `json:"subject"`
@@ -1104,7 +1131,7 @@ func (h *TransactionHandler) FindAllExpenses(w http.ResponseWriter, r *http.Requ
 	argIdx := 1
 
 	if expenseType != "" {
-		whereClauses = append(whereClauses, fmt.Sprintf("type = $%d", argIdx))
+		whereClauses = append(whereClauses, fmt.Sprintf("ex.type = $%d", argIdx))
 		args = append(args, expenseType)
 		argIdx++
 	}
@@ -1115,7 +1142,7 @@ func (h *TransactionHandler) FindAllExpenses(w http.ResponseWriter, r *http.Requ
 			response.Error(w, http.StatusBadRequest, "invalid subject_id format", err)
 			return
 		}
-		whereClauses = append(whereClauses, fmt.Sprintf("subject_id = $%d", argIdx))
+		whereClauses = append(whereClauses, fmt.Sprintf("ex.subject_id = $%d", argIdx))
 		args = append(args, subjectID)
 		argIdx++
 	}
@@ -1125,10 +1152,10 @@ func (h *TransactionHandler) FindAllExpenses(w http.ResponseWriter, r *http.Requ
 		whereSQL = "WHERE " + strings.Join(whereClauses, " AND ")
 	}
 
-	expenses := []Expense{}
+	expenses := []ExpenseListItem{}
 	var total int64
 
-	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM "%s".expense %s`, tenantID, whereSQL)
+	countQuery := fmt.Sprintf(`SELECT COUNT(*) FROM "%s".expense ex %s`, tenantID, whereSQL)
 	err := h.dbPool.QueryRow(r.Context(), countQuery, args...).Scan(&total)
 	if err != nil {
 		slog.Error("failed to count expenses", "err", err)
@@ -1137,12 +1164,18 @@ func (h *TransactionHandler) FindAllExpenses(w http.ResponseWriter, r *http.Requ
 	}
 
 	selectQuery := fmt.Sprintf(`
-		SELECT id, subject_id, type, amount, note, created_at
-		FROM "%s".expense
+		SELECT ex.id, ex.subject_id, ex.type, ex.amount, ex.note, ex.created_at,
+		       a.id, e.email, p.name, pv.name
+		FROM "%s".expense ex
+		LEFT JOIN "%s".account a ON ex.type = 'account' AND ex.subject_id = a.id
+		LEFT JOIN "%s".email e ON a.email_id = e.id
+		LEFT JOIN "%s".product_variant pv ON a.product_variant_id = pv.id
+		LEFT JOIN "%s".product p ON pv.product_id = p.id
 		%s
-		ORDER BY created_at DESC
+		ORDER BY %s
 		LIMIT $%d OFFSET $%d
-	`, tenantID, whereSQL, argIdx, argIdx+1)
+	`, tenantID, tenantID, tenantID, tenantID, tenantID, whereSQL,
+		expenseOrderByClause(r.URL.Query().Get("order_by"), r.URL.Query().Get("order_direction")), argIdx, argIdx+1)
 
 	selectArgs := append(args, limit, offset)
 	rows, err := h.dbPool.Query(r.Context(), selectQuery, selectArgs...)
@@ -1154,11 +1187,20 @@ func (h *TransactionHandler) FindAllExpenses(w http.ResponseWriter, r *http.Requ
 	defer rows.Close()
 
 	for rows.Next() {
-		var ex Expense
-		err = rows.Scan(&ex.ID, &ex.SubjectID, &ex.Type, &ex.Amount, &ex.Note, &ex.CreatedAt)
+		var ex ExpenseListItem
+		var accountID sql.NullInt64
+		var email, productName, variantName sql.NullString
+		err = rows.Scan(&ex.ID, &ex.SubjectID, &ex.Type, &ex.Amount, &ex.Note, &ex.CreatedAt, &accountID, &email, &productName, &variantName)
 		if err != nil {
 			response.Error(w, http.StatusInternalServerError, "database scan failed", err)
 			return
+		}
+		if accountID.Valid && email.Valid && productName.Valid && variantName.Valid {
+			ex.Account = &ExpenseAccountIdentity{
+				Email:              email.String,
+				ProductName:        productName.String,
+				ProductVariantName: variantName.String,
+			}
 		}
 		expenses = append(expenses, ex)
 	}

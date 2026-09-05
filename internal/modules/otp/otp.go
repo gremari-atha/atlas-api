@@ -235,6 +235,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, e)
 		return
 	}
+	rec.Account = h.accountInfo(r.Context(), tenant(r), rec.AccountID)
 	audit(r, "create", "otp_id", rec.ID, "account_id", a)
 	response.JSON(w, 201, rec)
 }
@@ -306,7 +307,7 @@ func (h *Handler) accountInfo(ctx context.Context, tenantID string, accountID *i
 	}
 	var a AccountInfo
 	a.ID = *accountID
-	err := h.db.QueryRow(ctx, "SELECT COALESCE(a.label, ''), e.email FROM "+database.TenantTable(tenantID, "account")+" a JOIN "+database.TenantTable(tenantID, "email")+" e ON e.id=a.email_id WHERE a.id=$1", *accountID).Scan(&a.Label, &a.Email)
+	err := h.db.QueryRow(ctx, "SELECT COALESCE(a.label, ''), e.email, p.name, pv.name FROM "+database.TenantTable(tenantID, "account")+" a JOIN "+database.TenantTable(tenantID, "email")+" e ON e.id=a.email_id JOIN "+database.TenantTable(tenantID, "product_variant")+" pv ON pv.id=a.product_variant_id JOIN "+database.TenantTable(tenantID, "product")+" p ON p.id=pv.product_id WHERE a.id=$1", *accountID).Scan(&a.Label, &a.Email, &a.ProductName, &a.VariantName)
 	if err != nil {
 		return nil
 	}
@@ -514,6 +515,7 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	x.AccountID = aid
+	x.Account = h.accountInfo(r.Context(), tenant(r), aid)
 	x.Secret = ""
 	audit(r, "update", "otp_id", id, "account_id", aid)
 	response.JSON(w, 200, x)

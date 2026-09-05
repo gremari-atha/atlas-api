@@ -45,10 +45,15 @@ func ParseURI(raw string) (Credential, error) {
 	if err != nil {
 		return Credential{}, err
 	}
-	c := Credential{Issuer: q.Get("issuer"), Label: label, Type: t, Algorithm: strings.ToLower(q.Get("algorithm")), Secret: secret}
-	if c.Issuer == "" && strings.Contains(label, ":") {
-		p := strings.SplitN(label, ":", 2)
-		c.Issuer, c.Label = strings.TrimSpace(p[0]), strings.TrimSpace(p[1])
+	c := Credential{Issuer: strings.TrimSpace(q.Get("issuer")), Label: strings.TrimSpace(label), Type: t, Algorithm: strings.ToLower(q.Get("algorithm")), Secret: secret}
+	if strings.Contains(c.Label, ":") {
+		p := strings.SplitN(c.Label, ":", 2)
+		prefix, remainder := strings.TrimSpace(p[0]), strings.TrimSpace(p[1])
+		if c.Issuer == "" {
+			c.Issuer, c.Label = prefix, remainder
+		} else if strings.EqualFold(prefix, c.Issuer) {
+			c.Label = remainder
+		}
 	}
 	if c.Algorithm == "" {
 		c.Algorithm = "sha1"

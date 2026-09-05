@@ -16,9 +16,11 @@ type Credential struct {
 }
 
 type AccountInfo struct {
-	ID    int64  `json:"id,string"`
-	Label string `json:"label"`
-	Email string `json:"email"`
+	ID          int64  `json:"id,string"`
+	Label       string `json:"label"`
+	Email       string `json:"email"`
+	ProductName string `json:"product_name"`
+	VariantName string `json:"variant_name"`
 }
 
 type Record struct {

@@ -65,8 +65,8 @@ func TestMD5GenerationIsBoundsSafe(t *testing.T) {
 }
 
 func TestParseSteamAndExport(t *testing.T) {
-	c, e := ParseURI("otpauth://steam/example?secret=JBSWY3DPEHPK3PXP")
-	if e != nil || c.Type != "steamtotp" || c.Digits != 5 || c.Issuer != "Steam" {
+	c, e := ParseURI("otpauth://steam/Steam:example?secret=JBSWY3DPEHPK3PXP&issuer=steam")
+	if e != nil || c.Type != "steamtotp" || c.Digits != 5 || c.Issuer != "Steam" || c.Label != "example" {
 		t.Fatalf("%+v %v", c, e)
 	}
 	if got := ExportURI(c); got[:16] != "otpauth://steam/" {
@@ -75,6 +75,40 @@ func TestParseSteamAndExport(t *testing.T) {
 	code, e := Generate(c, time.Unix(0, 0))
 	if e != nil || len(code) != 5 {
 		t.Fatalf("%q %v", code, e)
+	}
+}
+
+func TestParseURINormalizesMatchingIssuerPrefix(t *testing.T) {
+	tests := []struct {
+		name   string
+		uri    string
+		issuer string
+		label  string
+	}{
+		{"matching", "otpauth://totp/Netflix:user@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Netflix", "Netflix", "user@example.com"},
+		{"case insensitive", "otpauth://totp/NETFLIX:user@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Netflix", "Netflix", "user@example.com"},
+		{"issuer from label", "otpauth://totp/Netflix:user@example.com?secret=JBSWY3DPEHPK3PXP", "Netflix", "user@example.com"},
+		{"non-matching", "otpauth://totp/Personal:user@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Netflix", "Netflix", "Personal:user@example.com"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c, err := ParseURI(test.uri)
+			if err != nil || c.Issuer != test.issuer || c.Label != test.label {
+				t.Fatalf("%+v %v", c, err)
+			}
+		})
+	}
+}
+
+func TestVisibleLabelDoesNotChangeIdentity(t *testing.T) {
+	a, err := ParseURI("otpauth://totp/Netflix:user@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Netflix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := a
+	b.Label = "Netflix:user@example.com"
+	if identity(a) != identity(b) {
+		t.Fatal("visible label changed credential identity")
 	}
 }
 
@@ -102,6 +136,55 @@ func TestOptionalNull(t *testing.T) {
 	}
 }
 
+func TestOptionalID(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		set     bool
+		null    bool
+		value   int64
+		wantErr bool
+	}{
+		{"absent", `{}`, false, false, 0, false},
+		{"null", `{"account_id":null}`, true, true, 0, false},
+		{"string", `{"account_id":"123"}`, true, false, 123, false},
+		{"number", `{"account_id":123}`, true, false, 123, false},
+		{"empty", `{"account_id":""}`, true, false, 0, true},
+		{"text", `{"account_id":"abc"}`, true, false, 0, true},
+		{"zero", `{"account_id":0}`, true, false, 0, true},
+		{"negative", `{"account_id":-1}`, true, false, 0, true},
+		{"decimal", `{"account_id":1.5}`, true, false, 0, true},
+		{"boolean", `{"account_id":true}`, true, false, 0, true},
+		{"overflow", `{"account_id":"9223372036854775808"}`, true, false, 0, true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var p UpdateRequest
+			err := json.Unmarshal([]byte(test.body), &p)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("error=%v", err)
+			}
+			if !test.wantErr && (p.AccountID.Set != test.set || p.AccountID.Null != test.null || p.AccountID.Value != test.value) {
+				t.Fatalf("%+v", p.AccountID)
+			}
+		})
+	}
+}
+
+func TestAccountInfoJSONPresentation(t *testing.T) {
+	b, err := json.Marshal(AccountInfo{ID: 12, Label: "internal", Email: "atlas@example.com", ProductName: "Netflix", VariantName: "Premium"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var value map[string]any
+	if err = json.Unmarshal(b, &value); err != nil {
+		t.Fatal(err)
+	}
+	if value["id"] != "12" || value["email"] != "atlas@example.com" || value["product_name"] != "Netflix" || value["variant_name"] != "Premium" {
+		t.Fatalf("%s", b)
+	}
+}
+
 func TestDecodeRejectsTrailingJSON(t *testing.T) {
 	r := httptest.NewRequest("POST", "/otp", strings.NewReader(`{"uri":"x"} {"uri":"y"}`))
 	w := httptest.NewRecorder()
@@ -118,6 +201,10 @@ func TestJSONAndPlainImports(t *testing.T) {
 	}
 	ds, err = decodeImports([]string{"otpauth://hotp/test?secret=JBSWY3DPEHPK3PXP&counter=4"})
 	if err != nil || len(ds) != 1 || *ds[0].Credential.Counter != 4 {
+		t.Fatalf("%+v %v", ds, err)
+	}
+	ds, err = decodeImports([]string{`{"items":[{"type":1,"name":"Example","login":{"username":"mail","totp":"otpauth://totp/Example:mail?secret=JBSWY3DPEHPK3PXP&issuer=Example"}}]}`})
+	if err != nil || len(ds) != 1 || ds[0].Credential.Label != "mail" || ds[0].Credential.Issuer != "Example" {
 		t.Fatalf("%+v %v", ds, err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"atlas-api/internal/middleware"
+	"atlas-api/internal/modules/accountselection"
 	"atlas-api/internal/response"
 
 	"github.com/go-chi/chi/v5"
@@ -47,17 +48,18 @@ type Product struct {
 }
 
 type ProductVariant struct {
-	ID           int64     `json:"id,string"`
-	Name         string    `json:"name"`
-	Duration     int64     `json:"duration"`
-	Interval     int64     `json:"interval"`
-	Cooldown     int64     `json:"cooldown"`
-	CopyTemplate *string   `json:"copy_template"`
-	BasePrice    int64     `json:"base_price"`
-	ProductID    int64     `json:"product_id,string"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
-	Product      *Product  `json:"product,omitempty"`
+	ID                int64     `json:"id,string"`
+	Name              string    `json:"name"`
+	Duration          int64     `json:"duration"`
+	Interval          int64     `json:"interval"`
+	Cooldown          int64     `json:"cooldown"`
+	CopyTemplate      *string   `json:"copy_template"`
+	BasePrice         int64     `json:"base_price"`
+	AccountFillMethod string    `json:"account_fill_method"`
+	ProductID         int64     `json:"product_id,string"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+	Product           *Product  `json:"product,omitempty"`
 }
 
 type PlatformProduct struct {
@@ -82,22 +84,24 @@ type CreateProductWithVariantPayload struct {
 }
 
 type CreateVariantNested struct {
-	Name         string  `json:"name" validate:"required"`
-	Duration     int64   `json:"duration" validate:"required"`
-	Interval     int64   `json:"interval" validate:"required"`
-	Cooldown     int64   `json:"cooldown" validate:"required"`
-	CopyTemplate *string `json:"copy_template"`
-	BasePrice    int64   `json:"base_price"`
+	AccountFillMethod string  `json:"account_fill_method" validate:"omitempty,oneof=fill-first round-robin"`
+	Name              string  `json:"name" validate:"required"`
+	Duration          int64   `json:"duration" validate:"required"`
+	Interval          int64   `json:"interval" validate:"required"`
+	Cooldown          int64   `json:"cooldown" validate:"required"`
+	CopyTemplate      *string `json:"copy_template"`
+	BasePrice         int64   `json:"base_price"`
 }
 
 type CreateVariantPayload struct {
-	Name         string  `json:"name" validate:"required"`
-	Duration     int64   `json:"duration" validate:"required"`
-	Interval     int64   `json:"interval" validate:"required"`
-	Cooldown     int64   `json:"cooldown" validate:"required"`
-	CopyTemplate *string `json:"copy_template"`
-	BasePrice    int64   `json:"base_price"`
-	ProductID    int64   `json:"product_id,string" validate:"required"`
+	AccountFillMethod string  `json:"account_fill_method" validate:"omitempty,oneof=fill-first round-robin"`
+	Name              string  `json:"name" validate:"required"`
+	Duration          int64   `json:"duration" validate:"required"`
+	Interval          int64   `json:"interval" validate:"required"`
+	Cooldown          int64   `json:"cooldown" validate:"required"`
+	CopyTemplate      *string `json:"copy_template"`
+	BasePrice         int64   `json:"base_price"`
+	ProductID         int64   `json:"product_id,string" validate:"required"`
 }
 
 type UpdateProductPayload struct {
@@ -105,12 +109,13 @@ type UpdateProductPayload struct {
 }
 
 type UpdateVariantPayload struct {
-	Name         *string `json:"name"`
-	Duration     *int64  `json:"duration"`
-	Interval     *int64  `json:"interval"`
-	Cooldown     *int64  `json:"cooldown"`
-	CopyTemplate *string `json:"copy_template"`
-	BasePrice    *int64  `json:"base_price"`
+	AccountFillMethod *string `json:"account_fill_method" validate:"omitempty,oneof=fill-first round-robin"`
+	Name              *string `json:"name"`
+	Duration          *int64  `json:"duration"`
+	Interval          *int64  `json:"interval"`
+	Cooldown          *int64  `json:"cooldown"`
+	CopyTemplate      *string `json:"copy_template"`
+	BasePrice         *int64  `json:"base_price"`
 }
 
 type CreatePlatformProductPayload struct {
@@ -262,7 +267,7 @@ func (h *ProductHandler) FindAllProducts(w http.ResponseWriter, r *http.Request)
 		}
 
 		vRows, err := h.dbPool.Query(r.Context(), fmt.Sprintf(`
-			SELECT id, name, duration, interval, cooldown, copy_template, base_price, product_id, created_at, updated_at
+			SELECT id, name, duration, interval, cooldown, copy_template, base_price, account_fill_method, product_id, created_at, updated_at
 			FROM "%s".product_variant
 			WHERE product_id = ANY($1)
 			ORDER BY name ASC
@@ -272,7 +277,7 @@ func (h *ProductHandler) FindAllProducts(w http.ResponseWriter, r *http.Request)
 			variantMap := make(map[int64][]ProductVariant)
 			for vRows.Next() {
 				var v ProductVariant
-				if err := vRows.Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.ProductID, &v.CreatedAt, &v.UpdatedAt); err == nil {
+				if err := vRows.Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.AccountFillMethod, &v.ProductID, &v.CreatedAt, &v.UpdatedAt); err == nil {
 					variantMap[v.ProductID] = append(variantMap[v.ProductID], v)
 				}
 			}
@@ -306,7 +311,7 @@ func (h *ProductHandler) FindOneProduct(w http.ResponseWriter, r *http.Request) 
 	}
 
 	vRows, err := h.dbPool.Query(r.Context(), fmt.Sprintf(`
-		SELECT id, name, duration, interval, cooldown, copy_template, base_price, created_at, updated_at
+		SELECT id, name, duration, interval, cooldown, copy_template, base_price, account_fill_method, created_at, updated_at
 		FROM "%s".product_variant
 		WHERE product_id = $1
 		ORDER BY name ASC
@@ -316,7 +321,7 @@ func (h *ProductHandler) FindOneProduct(w http.ResponseWriter, r *http.Request) 
 		variants := []ProductVariant{}
 		for vRows.Next() {
 			var v ProductVariant
-			if err := vRows.Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.CreatedAt, &v.UpdatedAt); err == nil {
+			if err := vRows.Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.AccountFillMethod, &v.CreatedAt, &v.UpdatedAt); err == nil {
 				v.ProductID = id
 				variants = append(variants, v)
 			}
@@ -397,11 +402,11 @@ func (h *ProductHandler) CreateProductWithVariant(w http.ResponseWriter, r *http
 	for _, v := range payload.Variants {
 		var pv ProductVariant
 		err = tx.QueryRow(r.Context(), fmt.Sprintf(`
-			INSERT INTO "%s".product_variant (name, duration, interval, cooldown, copy_template, base_price, product_id, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
-			RETURNING id, name, duration, interval, cooldown, copy_template, base_price, product_id, created_at, updated_at
-		`, tenantID), v.Name, v.Duration, v.Interval, v.Cooldown, v.CopyTemplate, v.BasePrice, p.ID).Scan(
-			&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
+			INSERT INTO "%s".product_variant (name, duration, interval, cooldown, copy_template, base_price, product_id, account_fill_method, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
+			RETURNING id, name, duration, interval, cooldown, copy_template, base_price, account_fill_method, product_id, created_at, updated_at
+		`, tenantID), v.Name, v.Duration, v.Interval, v.Cooldown, v.CopyTemplate, v.BasePrice, p.ID, accountselection.DefaultMethod(v.AccountFillMethod)).Scan(
+			&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.AccountFillMethod, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
 		)
 		if err != nil {
 			slog.Error("failed to insert product variant within transaction", "err", err)
@@ -505,7 +510,7 @@ func (h *ProductHandler) FindAllVariants(w http.ResponseWriter, r *http.Request)
 	}
 
 	selectQuery := fmt.Sprintf(`
-		SELECT pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.product_id, pv.created_at, pv.updated_at,
+		SELECT pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.account_fill_method, pv.product_id, pv.created_at, pv.updated_at,
 		       p.name AS product_name
 		FROM "%s".product_variant pv
 		LEFT JOIN "%s".product p ON pv.product_id = p.id
@@ -527,7 +532,7 @@ func (h *ProductHandler) FindAllVariants(w http.ResponseWriter, r *http.Request)
 	for rows.Next() {
 		var v ProductVariant
 		var productName *string
-		err = rows.Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.ProductID, &v.CreatedAt, &v.UpdatedAt, &productName)
+		err = rows.Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.AccountFillMethod, &v.ProductID, &v.CreatedAt, &v.UpdatedAt, &productName)
 		if err != nil {
 			slog.Error("failed to scan product variant row", "err", err)
 			response.Error(w, http.StatusInternalServerError, "database scan failed", err)
@@ -553,12 +558,12 @@ func (h *ProductHandler) FindOneVariant(w http.ResponseWriter, r *http.Request) 
 	var v ProductVariant
 	var productName *string
 	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
-		SELECT pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.product_id, pv.created_at, pv.updated_at,
+		SELECT pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.account_fill_method, pv.product_id, pv.created_at, pv.updated_at,
 		       p.name AS product_name
 		FROM "%s".product_variant pv
 		LEFT JOIN "%s".product p ON pv.product_id = p.id
 		WHERE pv.id = $1
-	`, tenantID, tenantID), id).Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.ProductID, &v.CreatedAt, &v.UpdatedAt, &productName)
+	`, tenantID, tenantID), id).Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.AccountFillMethod, &v.ProductID, &v.CreatedAt, &v.UpdatedAt, &productName)
 
 	if err != nil {
 		response.Error(w, http.StatusNotFound, fmt.Sprintf("productVariant dengan id: %d tidak ditemukan", id), err)
@@ -590,11 +595,11 @@ func (h *ProductHandler) CreateVariant(w http.ResponseWriter, r *http.Request) {
 
 	var v ProductVariant
 	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
-		INSERT INTO "%s".product_variant (name, duration, interval, cooldown, copy_template, base_price, product_id, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
-		RETURNING id, name, duration, interval, cooldown, copy_template, base_price, product_id, created_at, updated_at
-	`, tenantID), payload.Name, payload.Duration, payload.Interval, payload.Cooldown, payload.CopyTemplate, payload.BasePrice, payload.ProductID).Scan(
-		&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.ProductID, &v.CreatedAt, &v.UpdatedAt,
+		INSERT INTO "%s".product_variant (name, duration, interval, cooldown, copy_template, base_price, product_id, account_fill_method, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
+		RETURNING id, name, duration, interval, cooldown, copy_template, base_price, account_fill_method, product_id, created_at, updated_at
+	`, tenantID), payload.Name, payload.Duration, payload.Interval, payload.Cooldown, payload.CopyTemplate, payload.BasePrice, payload.ProductID, accountselection.DefaultMethod(payload.AccountFillMethod)).Scan(
+		&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.AccountFillMethod, &v.ProductID, &v.CreatedAt, &v.UpdatedAt,
 	)
 
 	if err != nil {
@@ -628,6 +633,11 @@ func (h *ProductHandler) UpdateVariant(w http.ResponseWriter, r *http.Request) {
 	if payload.Name != nil {
 		query += fmt.Sprintf("name = $%d, ", argIdx)
 		args = append(args, *payload.Name)
+		argIdx++
+	}
+	if payload.AccountFillMethod != nil {
+		query += fmt.Sprintf("account_fill_method = $%d, ", argIdx)
+		args = append(args, *payload.AccountFillMethod)
 		argIdx++
 	}
 	if payload.Duration != nil {
@@ -680,9 +690,9 @@ func (h *ProductHandler) UpdateVariant(w http.ResponseWriter, r *http.Request) {
 
 	var v ProductVariant
 	_ = h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
-		SELECT id, name, duration, interval, cooldown, copy_template, base_price, product_id, created_at, updated_at
+		SELECT id, name, duration, interval, cooldown, copy_template, base_price, account_fill_method, product_id, created_at, updated_at
 		FROM "%s".product_variant WHERE id = $1
-	`, tenantID), id).Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.ProductID, &v.CreatedAt, &v.UpdatedAt)
+	`, tenantID), id).Scan(&v.ID, &v.Name, &v.Duration, &v.Interval, &v.Cooldown, &v.CopyTemplate, &v.BasePrice, &v.AccountFillMethod, &v.ProductID, &v.CreatedAt, &v.UpdatedAt)
 
 	response.JSON(w, http.StatusOK, v)
 }
@@ -766,7 +776,7 @@ func (h *ProductHandler) FindAllPlatformProducts(w http.ResponseWriter, r *http.
 
 	selectQuery := fmt.Sprintf(`
 		SELECT pp.id, pp.platform, pp.name, pp.variant, pp.product_variant_id, pp.created_at, pp.updated_at,
-		       pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.product_id, pv.created_at, pv.updated_at,
+		       pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.account_fill_method, pv.product_id, pv.created_at, pv.updated_at,
 		       p.id, p.name
 		FROM "%s".platform_product pp
 		LEFT JOIN "%s".product_variant pv ON pp.product_variant_id = pv.id
@@ -792,7 +802,7 @@ func (h *ProductHandler) FindAllPlatformProducts(w http.ResponseWriter, r *http.
 		var p Product
 		err = rows.Scan(
 			&pp.ID, &pp.Platform, &pp.Name, &pp.Variant, &pp.ProductVariantID, &pp.CreatedAt, &pp.UpdatedAt,
-			&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
+			&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.AccountFillMethod, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
 			&p.ID, &p.Name,
 		)
 		if err != nil {
@@ -818,7 +828,7 @@ func (h *ProductHandler) FindOnePlatformProduct(w http.ResponseWriter, r *http.R
 	var p Product
 	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
 		SELECT pp.id, pp.platform, pp.name, pp.variant, pp.product_variant_id, pp.created_at, pp.updated_at,
-		       pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.product_id, pv.created_at, pv.updated_at,
+		       pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.account_fill_method, pv.product_id, pv.created_at, pv.updated_at,
 		       p.id, p.name
 		FROM "%s".platform_product pp
 		LEFT JOIN "%s".product_variant pv ON pp.product_variant_id = pv.id
@@ -826,7 +836,7 @@ func (h *ProductHandler) FindOnePlatformProduct(w http.ResponseWriter, r *http.R
 		WHERE pp.id = $1
 	`, tenantID, tenantID, tenantID), id).Scan(
 		&pp.ID, &pp.Platform, &pp.Name, &pp.Variant, &pp.ProductVariantID, &pp.CreatedAt, &pp.UpdatedAt,
-		&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
+		&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.AccountFillMethod, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
 		&p.ID, &p.Name,
 	)
 
@@ -900,7 +910,7 @@ func (h *ProductHandler) CreatePlatformProduct(w http.ResponseWriter, r *http.Re
 	var p Product
 	err = h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
 		SELECT pp.id, pp.platform, pp.name, pp.variant, pp.product_variant_id, pp.created_at, pp.updated_at,
-		       pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.product_id, pv.created_at, pv.updated_at,
+		       pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.account_fill_method, pv.product_id, pv.created_at, pv.updated_at,
 		       p.id, p.name
 		FROM "%s".platform_product pp
 		LEFT JOIN "%s".product_variant pv ON pp.product_variant_id = pv.id
@@ -908,7 +918,7 @@ func (h *ProductHandler) CreatePlatformProduct(w http.ResponseWriter, r *http.Re
 		WHERE pp.id = $1
 	`, tenantID, tenantID, tenantID), newID).Scan(
 		&pp.ID, &pp.Platform, &pp.Name, &pp.Variant, &pp.ProductVariantID, &pp.CreatedAt, &pp.UpdatedAt,
-		&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
+		&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.AccountFillMethod, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
 		&p.ID, &p.Name,
 	)
 
@@ -1037,7 +1047,7 @@ func (h *ProductHandler) UpdatePlatformProduct(w http.ResponseWriter, r *http.Re
 	var p Product
 	err = h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
 		SELECT pp.id, pp.platform, pp.name, pp.variant, pp.product_variant_id, pp.created_at, pp.updated_at,
-		       pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.product_id, pv.created_at, pv.updated_at,
+		       pv.id, pv.name, pv.duration, pv.interval, pv.cooldown, pv.copy_template, pv.base_price, pv.account_fill_method, pv.product_id, pv.created_at, pv.updated_at,
 		       p.id, p.name
 		FROM "%s".platform_product pp
 		LEFT JOIN "%s".product_variant pv ON pp.product_variant_id = pv.id
@@ -1045,7 +1055,7 @@ func (h *ProductHandler) UpdatePlatformProduct(w http.ResponseWriter, r *http.Re
 		WHERE pp.id = $1
 	`, tenantID, tenantID, tenantID), id).Scan(
 		&pp.ID, &pp.Platform, &pp.Name, &pp.Variant, &pp.ProductVariantID, &pp.CreatedAt, &pp.UpdatedAt,
-		&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
+		&pv.ID, &pv.Name, &pv.Duration, &pv.Interval, &pv.Cooldown, &pv.CopyTemplate, &pv.BasePrice, &pv.AccountFillMethod, &pv.ProductID, &pv.CreatedAt, &pv.UpdatedAt,
 		&p.ID, &p.Name,
 	)
 	if err == nil {

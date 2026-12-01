@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"atlas-api/internal/middleware"
+	"atlas-api/internal/modules/accountselection"
 	"atlas-api/internal/response"
 
 	"github.com/go-chi/chi/v5"
@@ -624,6 +625,16 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 	var failedItems []map[string]interface{}
 	var totalPrice int64 = 0
 	updatedAccounts := make(map[int64]bool)
+	var automaticVariantIDs []int64
+	for _, item := range payload.Items {
+		if item.AccountProfileID == nil {
+			automaticVariantIDs = append(automaticVariantIDs, item.ProductVariantID)
+		}
+	}
+	if err := accountselection.LockVariants(r.Context(), tx, tenantID, automaticVariantIDs); err != nil {
+		response.Error(w, http.StatusInternalServerError, "failed to prepare account selection", err)
+		return
+	}
 
 	for _, item := range payload.Items {
 		var finalProfileID int64
@@ -660,78 +671,8 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 			finalProfileID = *item.AccountProfileID
 			finalProductID = productID
 		} else {
-			// CTE lookup
-			sqlQuery := fmt.Sprintf(`WITH now_ts AS (
-					SELECT NOW() AS current_time
-				),
-				candidate_stats AS (
-					SELECT
-						ap.id AS profile_id,
-						ap.account_id,
-						pv.cooldown,
-						pv.duration,
-						ap.max_user,
-						pv.product_id,
-						pv.base_price,
-						p.name AS product_name,
-						COUNT(au.id) AS current_user_count,
-						MAX(au.created_at) AS last_user_created_at,
-						SUM(COUNT(au.id)) OVER(PARTITION BY ap.account_id) AS total_account_users
-					FROM
-						"%s".account_profile AS ap
-						JOIN "%s".account AS a ON ap.account_id = a.id
-						JOIN "%s".product_variant AS pv ON a.product_variant_id = pv.id
-						JOIN "%s".product AS p ON pv.product_id = p.id
-						LEFT JOIN "%s".account_user AS au
-							ON ap.id = au.account_profile_id
-							AND au.status = 'active'
-					WHERE
-						a.product_variant_id = $1
-						AND ap.allow_generate = true
-						AND a.status != 'disable'
-						AND a.freeze_until IS NULL
-					GROUP BY
-						ap.id, pv.cooldown, pv.duration, ap.max_user, ap.account_id, pv.product_id, pv.base_price, p.name
-				)
-				SELECT
-					cs.profile_id AS "candidateProfileId",
-					cs.account_id AS "accountId",
-					cs.product_id AS "productId",
-					cs.base_price AS "basePrice",
-					cs.product_name AS "productName",
-					cs.duration AS "duration",
-					CASE
-						WHEN (
-							cs.last_user_created_at IS NULL OR
-							n.current_time - cs.last_user_created_at > (cs.cooldown / 1000) * INTERVAL '1 second'
-						) THEN 'available'
-						ELSE 'cooldown'
-					END AS status
-				FROM
-					candidate_stats AS cs
-					CROSS JOIN now_ts n
-				WHERE
-					cs.current_user_count < cs.max_user
-				ORDER BY
-					CASE
-						WHEN (
-							cs.last_user_created_at IS NULL OR
-							n.current_time - cs.last_user_created_at > (cs.cooldown / 1000) * INTERVAL '1 second'
-						) THEN 1
-						ELSE 2
-					END ASC,
-					CASE
-						WHEN cs.current_user_count > 0 THEN 0
-						ELSE 1
-					END ASC,
-					cs.total_account_users DESC,
-					(cs.max_user - cs.current_user_count) ASC,
-					cs.profile_id ASC
-				LIMIT 1;`, tenantID, tenantID, tenantID, tenantID, tenantID)
-
-			var candidateProfileId, accountId, productId, basePrice int64
-			var status, productName string
-			err = tx.QueryRow(r.Context(), sqlQuery, item.ProductVariantID).Scan(&candidateProfileId, &accountId, &productId, &basePrice, &productName, &durationMs, &status)
+			candidate, selectErr := accountselection.Select(r.Context(), tx, tenantID, item.ProductVariantID)
+			err = selectErr
 			if err != nil {
 				failedItems = append(failedItems, map[string]interface{}{
 					"availability_status": "NOT_AVAILABLE",
@@ -741,20 +682,21 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 				continue
 			}
 
-			if status == "cooldown" {
+			if candidate.Status == "cooldown" {
 				failedItems = append(failedItems, map[string]interface{}{
 					"availability_status": "COOLDOWN",
 					"product_variant_id":  strconv.FormatInt(item.ProductVariantID, 10),
-					"product_name":        productName,
+					"product_name":        candidate.ProductName,
 				})
 				continue
 			}
 
-			finalProfileID = candidateProfileId
-			finalAccountID = accountId
-			finalProductID = productId
-			finalPVBasePrice = basePrice
-			finalProductName = productName
+			finalProfileID = candidate.ProfileID
+			finalAccountID = candidate.AccountID
+			finalProductID = candidate.ProductID
+			finalPVBasePrice = candidate.BasePrice
+			finalProductName = candidate.ProductName
+			durationMs = candidate.Duration
 		}
 
 		// Calculate expired_at if durationMs is valid

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"atlas-api/internal/middleware"
+	"atlas-api/internal/modules/accountselection"
 	"atlas-api/internal/response"
 	"atlas-api/internal/scheduler"
 
@@ -1674,82 +1675,21 @@ func (h *AccountHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		// DYNAMIC CTE SLOT LOOKUP PRESERVED EXACTLY AS NestJS SQL
-		sqlQuery := fmt.Sprintf(`WITH now_ts AS (
-				SELECT NOW() AS current_time
-			),
-			candidate_stats AS (
-				SELECT
-					ap.id AS profile_id,
-					ap.account_id,
-					pv.cooldown,
-					ap.max_user,
-					COUNT(au.id) AS current_user_count,
-					MAX(au.created_at) AS last_user_created_at,
-					SUM(COUNT(au.id)) OVER(PARTITION BY ap.account_id) AS total_account_users
-				FROM
-					"%s".account_profile AS ap
-					JOIN "%s".account AS a ON ap.account_id = a.id
-					JOIN "%s".product_variant AS pv ON a.product_variant_id = pv.id
-					LEFT JOIN "%s".account_user AS au
-						ON ap.id = au.account_profile_id
-						AND au.status = 'active'
-				WHERE
-					a.product_variant_id = $1
-					AND ap.allow_generate = true
-					AND a.status != 'disable'
-					AND a.freeze_until IS NULL
-				GROUP BY
-					ap.id, pv.cooldown, ap.max_user, ap.account_id
-			)
-			SELECT
-				cs.profile_id AS "candidateProfileId",
-				cs.account_id AS "accountId",
-				CASE
-					WHEN (
-						cs.last_user_created_at IS NULL OR
-						n.current_time - cs.last_user_created_at > (cs.cooldown / 1000) * INTERVAL '1 second'
-					) THEN 'available'
-					ELSE 'cooldown'
-				END AS status
-			FROM
-				candidate_stats AS cs
-				CROSS JOIN now_ts n
-			WHERE
-				cs.current_user_count < cs.max_user
-			ORDER BY
-				CASE
-					WHEN (
-						cs.last_user_created_at IS NULL OR
-						n.current_time - cs.last_user_created_at > (cs.cooldown / 1000) * INTERVAL '1 second'
-					) THEN 1
-					ELSE 2
-				END ASC,
-				CASE
-					WHEN cs.current_user_count > 0 THEN 0
-					ELSE 1
-				END ASC,
-				cs.total_account_users DESC,
-				(cs.max_user - cs.current_user_count) ASC,
-				cs.profile_id ASC
-			LIMIT 1;`, tenantID, tenantID, tenantID, tenantID)
-
-		var candidateProfileId, accountId int64
-		var status string
-		err = tx.QueryRow(r.Context(), sqlQuery, payload.ProductVariantID).Scan(&candidateProfileId, &accountId, &status)
+		candidate, selectErr := accountselection.Select(r.Context(), tx, tenantID, payload.ProductVariantID)
+		err = selectErr
 		if err != nil {
 			slog.Warn("no candidate profile found for variant", "variant_id", payload.ProductVariantID)
 			response.Error(w, http.StatusBadRequest, "No account profile available", err)
 			return
 		}
 
-		if status == "cooldown" {
+		if candidate.Status == "cooldown" {
 			response.Error(w, http.StatusBadRequest, "All accounts are currently in cooldown")
 			return
 		}
 
-		finalProfileID = candidateProfileId
-		finalAccountID = accountId
+		finalProfileID = candidate.ProfileID
+		finalAccountID = candidate.AccountID
 	}
 
 	// Fetch the variant duration for finalProfileID

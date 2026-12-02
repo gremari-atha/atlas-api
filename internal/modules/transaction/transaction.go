@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"atlas-api/internal/middleware"
-	"atlas-api/internal/modules/accountselection"
 	"atlas-api/internal/response"
 
 	"github.com/go-chi/chi/v5"
@@ -203,6 +202,14 @@ func validateEmailSubjectEventContext(contextValue *string, extractMethod string
 type TransactionHandler struct {
 	dbPool      *pgxpool.Pool
 	redisClient *redis.Client
+}
+
+func transactionMissing(w http.ResponseWriter, id string, err error) {
+	if portalIDPattern.MatchString(strings.ToUpper(id)) {
+		response.Error(w, 404, "transaction tidak ditemukan")
+		return
+	}
+	response.Error(w, 404, fmt.Sprintf("transaction dengan id: %s tidak ditemukan", id), err)
 }
 
 func NewTransactionHandler(dbPool *pgxpool.Pool, redisClient *redis.Client) *TransactionHandler {
@@ -477,7 +484,7 @@ func (h *TransactionHandler) writeTransactionResponse(w http.ResponseWriter, r *
 	`, tenantID), id).Scan(&t.ID, &t.Customer, &t.Platform, &t.TotalPrice, &t.CreatedAt)
 
 	if err != nil {
-		response.Error(w, http.StatusNotFound, fmt.Sprintf("transaction dengan id: %s tidak ditemukan", id), err)
+		transactionMissing(w, id, err)
 		return
 	}
 
@@ -563,11 +570,19 @@ func (h *TransactionHandler) writeTransactionResponse(w http.ResponseWriter, r *
 					it.User = &u
 				}
 				items = append(items, it)
+			} else {
+				response.JSON(w, 503, map[string]any{"error": "transaction projection unavailable", "committed": true, "transaction_id": id})
+				return
 			}
+		}
+		if rows.Err() != nil {
+			response.JSON(w, 503, map[string]any{"error": "transaction projection unavailable", "committed": true, "transaction_id": id})
+			return
 		}
 		t.Items = items
 	} else {
-		t.Items = []TransactionItem{}
+		response.JSON(w, 503, map[string]any{"error": "transaction projection unavailable", "committed": true, "transaction_id": id})
+		return
 	}
 
 	if includeAccountUsers {
@@ -591,6 +606,10 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 	uCtx, _ := middleware.GetUserContext(r.Context())
 	tenantID := uCtx.TenantID
 	payload := middleware.GetBody[CreateTransactionPayload](r)
+	if reservedNamespace(payload) {
+		response.Error(w, 422, "portal transactions require trusted fulfillment")
+		return
+	}
 
 	// Idempotency check if transaction ID is provided
 	if payload.ID != "" {
@@ -601,8 +620,7 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 		`, tenantID), payload.ID).Scan(&t.ID, &t.Customer, &t.Platform, &t.TotalPrice, &t.CreatedAt)
 
 		if err == nil {
-			// Idempotent hit: return existing transaction details
-			slog.Info("idempotency check hit, returning existing transaction", "transaction_id", payload.ID)
+			// Read only; never repeat effects when a later projection fails.
 			h.writeTransactionResponse(w, r, payload.ID, true)
 			return
 		}
@@ -615,110 +633,32 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 	}
 	defer tx.Rollback(r.Context())
 
-	transactionID := payload.ID
-	if transactionID == "" {
-		transactionID = generateRandomNumericID()
-	}
-
-	var transactionItems []TransactionItem
-	var generatedUsers []UserInfo
-	var failedItems []map[string]interface{}
-	var totalPrice int64 = 0
-	updatedAccounts := make(map[int64]bool)
-	var automaticVariantIDs []int64
-	for _, item := range payload.Items {
-		if item.AccountProfileID == nil {
-			automaticVariantIDs = append(automaticVariantIDs, item.ProductVariantID)
-		}
-	}
-	if err := accountselection.LockVariants(r.Context(), tx, tenantID, automaticVariantIDs); err != nil {
-		response.Error(w, http.StatusInternalServerError, "failed to prepare account selection", err)
+	result, err := CreateLegacyInTx(r.Context(), tx, tenantID, payload)
+	if err != nil {
+		response.Error(w, 500, "failed to create transaction")
 		return
 	}
-
-	for _, item := range payload.Items {
-		var finalProfileID int64
-		var finalAccountID int64
-		var finalProductID int64
-		var finalPVBasePrice int64
-		var finalProductName string
-		var count int
-		var pvID int64
-		var productID int64
-		var durationMs int64
-
-		if item.AccountProfileID != nil {
-			// Check specific profile
-			err = tx.QueryRow(r.Context(), fmt.Sprintf(`
-				SELECT ap.account_id, ap.max_user, COUNT(au.id), a.product_variant_id, pv.product_id, pv.base_price, p.name, pv.duration
-				FROM "%s".account_profile ap
-				JOIN "%s".account a ON ap.account_id = a.id
-				JOIN "%s".product_variant pv ON a.product_variant_id = pv.id
-				JOIN "%s".product p ON pv.product_id = p.id
-				LEFT JOIN "%s".account_user au ON ap.id = au.account_profile_id AND au.status = 'active'
-				WHERE ap.id = $1
-				GROUP BY ap.account_id, ap.max_user, a.product_variant_id, pv.product_id, pv.base_price, p.name, pv.duration
-			`, tenantID, tenantID, tenantID, tenantID, tenantID), *item.AccountProfileID).Scan(&finalAccountID, &finalProfileID, &count, &pvID, &productID, &finalPVBasePrice, &finalProductName, &durationMs)
-
-			if err != nil || count >= int(finalProfileID) {
-				failedItems = append(failedItems, map[string]interface{}{
-					"availability_status": "NOT_AVAILABLE",
-					"product_variant_id":  strconv.FormatInt(item.ProductVariantID, 10),
-					"product_name":        "-",
-				})
-				continue
-			}
-			finalProfileID = *item.AccountProfileID
-			finalProductID = productID
-		} else {
-			candidate, selectErr := accountselection.Select(r.Context(), tx, tenantID, item.ProductVariantID)
-			err = selectErr
-			if err != nil {
-				failedItems = append(failedItems, map[string]interface{}{
-					"availability_status": "NOT_AVAILABLE",
-					"product_variant_id":  strconv.FormatInt(item.ProductVariantID, 10),
-					"product_name":        "-",
-				})
-				continue
-			}
-
-			if candidate.Status == "cooldown" {
-				failedItems = append(failedItems, map[string]interface{}{
-					"availability_status": "COOLDOWN",
-					"product_variant_id":  strconv.FormatInt(item.ProductVariantID, 10),
-					"product_name":        candidate.ProductName,
-				})
-				continue
-			}
-
-			finalProfileID = candidate.ProfileID
-			finalAccountID = candidate.AccountID
-			finalProductID = candidate.ProductID
-			finalPVBasePrice = candidate.BasePrice
-			finalProductName = candidate.ProductName
-			durationMs = candidate.Duration
-		}
-
-		// Calculate expired_at if durationMs is valid
-		var expiredAt *time.Time
-		if durationMs > 0 {
-			t := time.Now().Add(time.Duration(durationMs) * time.Millisecond)
-			expiredAt = &t
-		}
-
-		// Insert active account user
-		var u UserInfo
-		err = tx.QueryRow(r.Context(), fmt.Sprintf(`
-			INSERT INTO "%s".account_user (name, status, expired_at, account_profile_id, account_id, created_at, updated_at)
-			VALUES ($1, 'active', $2, $3, $4, NOW(), NOW())
-			RETURNING id, name, status, expired_at, account_profile_id, account_id, created_at, updated_at
-		`, tenantID), payload.Customer, expiredAt, finalProfileID, finalAccountID).Scan(&u.ID, &u.Name, &u.Status, &u.ExpiredAt, &u.AccountProfileID, &u.AccountID, &u.CreatedAt, &u.UpdatedAt)
-		if err != nil {
-			response.Error(w, http.StatusInternalServerError, "failed to insert account user", err)
-			return
-		}
-
-		// Fetch nested profile and account details for UserInfo response
+	if result.Existing {
+		_ = tx.Rollback(r.Context())
+		h.writeTransactionResponse(w, r, result.Transaction.ID, true)
+		return
+	}
+	if result.Transaction == nil {
+		_ = tx.Rollback(r.Context())
+		response.JSON(w, 200, map[string]any{"account_user": result.Failures})
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		response.Error(w, 500, "failed to commit transaction")
+		return
+	}
+	// Projection is deliberately after commit. Its failure must never rerun the
+	// write module; clients can read this same ID without creating another user.
+	projectionIncomplete := false
+	for index := range result.Users {
+		u := &result.Users[index]
+		finalProfileID, finalAccountID := u.AccountProfileID, u.AccountID
+		// Fetch nested profile and account details for UserInfo response.
 		{
 			var ap ProfileInfo
 			var a AccountInfo
@@ -730,7 +670,7 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 			var aPass, aStatus, eMail, pvName, pvCopyTemplate, pName sql.NullString
 			var subExpiry sql.NullTime
 
-			fetchErr := tx.QueryRow(r.Context(), fmt.Sprintf(`
+			fetchErr := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
 				SELECT 
 					ap.name, ap.max_user, ap.allow_generate, ap.metadata, ap.account_id,
 					a.account_password, a.subscription_expiry, a.status, a.billing, a.email_id, a.product_variant_id,
@@ -792,126 +732,30 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 					u.Account = &a
 				}
 			} else {
-				slog.Error("failed to fetch nested details for UserInfo in transaction", "profile_id", finalProfileID, "err", fetchErr)
+				projectionIncomplete = true
+				slog.Error("transaction committed; account projection unavailable")
 			}
 		}
 
-		// Track modified account ID for syncing later
-		updatedAccounts[finalAccountID] = true
-
-		itemPrice := finalPVBasePrice
-		if item.Price != nil {
-			itemPrice = *item.Price
-		}
-		totalPrice += itemPrice
-
-		// Build transaction item list
-		it := TransactionItem{
-			TransactionID:    transactionID,
-			Price:            itemPrice,
-			AccountID:        &finalAccountID,
-			AccountUserID:    &u.ID,
-			ProductID:        &finalProductID,
-			ProductVariantID: &item.ProductVariantID,
-		}
-		transactionItems = append(transactionItems, it)
-		generatedUsers = append(generatedUsers, u)
 	}
-
-	if len(transactionItems) == 0 {
-		// Rollback and return failed users lists
-		tx.Rollback(r.Context())
-		response.JSON(w, http.StatusOK, map[string]interface{}{
-			"account_user": failedItems,
-		})
-		return
-	}
-
-	// Sync account status and batch dates for all modified accounts
-	for accID := range updatedAccounts {
-		_, err = tx.Exec(r.Context(), fmt.Sprintf(`
-			UPDATE "%s".account
-			SET status = CASE
-				WHEN EXISTS (
-					SELECT 1 FROM "%s".account_user
-					WHERE account_id = $1 AND status = 'active'
-				) THEN 'active'
-				ELSE 'ready'
-			END,
-			batch_end_date = (
-				SELECT MAX(expired_at) FROM "%s".account_user
-				WHERE account_id = $1 AND status = 'active'
-			),
-			batch_start_date = CASE
-				WHEN EXISTS (
-					SELECT 1 FROM "%s".account_user
-					WHERE account_id = $1 AND status = 'active'
-				) THEN COALESCE(
-					batch_start_date,
-					(
-						SELECT MIN(created_at) FROM "%s".account_user
-						WHERE account_id = $1 AND status = 'active'
-					),
-					NOW()
-				)
-				ELSE NULL
-			END
-			WHERE id = $2 AND status != 'disable'
-		`, tenantID, tenantID, tenantID, tenantID, tenantID), accID, accID)
-		if err != nil {
-			slog.Error("failed to sync account status and batch dates on transaction", "account_id", accID, "err", err)
-		}
-	}
-
-	// Create transaction
-	var t Transaction
-	err = tx.QueryRow(r.Context(), fmt.Sprintf(`
-		INSERT INTO "%s".transaction_ts (id, customer, platform, total_price, created_at)
-		VALUES ($1, $2, $3, $4, NOW())
-		RETURNING id, customer, platform, total_price, created_at
-	`, tenantID), transactionID, payload.Customer, payload.Platform, totalPrice).Scan(&t.ID, &t.Customer, &t.Platform, &t.TotalPrice, &t.CreatedAt)
-	if err != nil {
-		slog.Error("failed to create transaction_ts record", "err", err)
-		response.Error(w, http.StatusInternalServerError, "failed to insert transaction record", err)
-		return
-	}
-
-	// Bulk insert items (since hypertable cannot bulk insert returning id in postgres easily, we do them in a loop)
-	for i, item := range transactionItems {
-		var id int64
-		err = tx.QueryRow(r.Context(), fmt.Sprintf(`
-			INSERT INTO "%s".transaction_item_ts (transaction_id, price, account_id, account_user_id, product_id, product_variant_id, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, NOW())
-			RETURNING id
-		`, tenantID), item.TransactionID, item.Price, item.AccountID, item.AccountUserID, item.ProductID, item.ProductVariantID).Scan(&id)
-		if err != nil {
-			slog.Error("failed to insert transaction_item_ts", "err", err)
-			response.Error(w, http.StatusInternalServerError, "failed to insert transaction items", err)
-			return
-		}
-		transactionItems[i].ID = id
-	}
-
-	if err := tx.Commit(r.Context()); err != nil {
-		response.Error(w, http.StatusInternalServerError, "failed to commit transaction", err)
-		return
-	}
-
-	t.Items = transactionItems
 
 	// Format response to combine users list
 	var finalUsersResponse []interface{}
-	for _, gu := range generatedUsers {
+	for _, gu := range result.Users {
 		finalUsersResponse = append(finalUsersResponse, gu)
 	}
-	for _, fi := range failedItems {
+	for _, fi := range result.Failures {
 		finalUsersResponse = append(finalUsersResponse, fi)
 	}
 
-	response.JSON(w, http.StatusCreated, map[string]interface{}{
-		"transaction":  t,
+	resultBody := map[string]interface{}{
+		"transaction":  result.Transaction,
 		"account_user": finalUsersResponse,
-	})
+	}
+	if projectionIncomplete {
+		resultBody["projection_incomplete"] = true
+	}
+	response.JSON(w, http.StatusCreated, resultBody)
 }
 
 func (h *TransactionHandler) UpdateTransaction(w http.ResponseWriter, r *http.Request) {
@@ -919,6 +763,14 @@ func (h *TransactionHandler) UpdateTransaction(w http.ResponseWriter, r *http.Re
 	tenantID := uCtx.TenantID
 	id := chi.URLParam(r, "id")
 	payload := middleware.GetBody[UpdateTransactionPayload](r)
+	if payload.Platform != nil && strings.EqualFold(strings.TrimSpace(*payload.Platform), "portal") {
+		response.Error(w, 422, "portal transactions require trusted fulfillment")
+		return
+	}
+	if payload.Platform != nil && portalIDPattern.MatchString(strings.ToUpper(id)) {
+		response.Error(w, 422, "portal transaction platform is immutable")
+		return
+	}
 
 	if payload.Customer == nil && payload.Platform == nil {
 		var updated Transaction
@@ -927,7 +779,7 @@ func (h *TransactionHandler) UpdateTransaction(w http.ResponseWriter, r *http.Re
 			FROM "%s".transaction_ts WHERE id = $1
 		`, tenantID), id).Scan(&updated.ID, &updated.Customer, &updated.Platform, &updated.TotalPrice, &updated.CreatedAt)
 		if err != nil {
-			response.Error(w, http.StatusNotFound, fmt.Sprintf("transaction dengan id: %s tidak ditemukan", id), err)
+			transactionMissing(w, id, err)
 			return
 		}
 		response.JSON(w, http.StatusOK, updated)
@@ -990,7 +842,7 @@ func (h *TransactionHandler) UpdateTransaction(w http.ResponseWriter, r *http.Re
 	}
 
 	if res.RowsAffected() == 0 {
-		response.Error(w, http.StatusNotFound, fmt.Sprintf("transaction dengan id: %s tidak ditemukan", id))
+		transactionMissing(w, id, nil)
 		return
 	}
 
@@ -1028,7 +880,7 @@ func (h *TransactionHandler) RemoveTransaction(w http.ResponseWriter, r *http.Re
 	}
 
 	if res.RowsAffected() == 0 {
-		response.Error(w, http.StatusNotFound, fmt.Sprintf("transaction dengan id: %s tidak ditemukan", id), err)
+		transactionMissing(w, id, err)
 		return
 	}
 

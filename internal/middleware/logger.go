@@ -72,6 +72,11 @@ func StructuredLogger(next http.Handler) http.Handler {
 			// Extract tenant and role from headers/token unverified to log it with context
 			tenantID, role := extractTenantAndRole(r)
 			path := r.URL.Path
+			if strings.HasPrefix(path, "/transaction/") {
+				// A portal transaction identifier is also a secret claim code.
+				// Tenant management failures must not put it into access logs.
+				path = "/transaction/[redacted]"
+			}
 			if strings.HasPrefix(path, "/_portal-api/") || strings.HasPrefix(path, "/_portal-media/") {
 				// Public callers may put claim codes, secrets or forged tenant IDs
 				// in arbitrary paths/headers. Log only a constant surface label.

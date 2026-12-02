@@ -26,3 +26,16 @@ func TestPortalFailureLogDoesNotCopyCallerPathsOrIdentity(t *testing.T) {
 		t.Fatal("public failure log copied a caller-provided secret")
 	}
 }
+
+func TestPortalTransactionIDIsNotCopiedIntoTenantFailureAccessLog(t *testing.T) {
+	var buffer bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buffer, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	const ap = "APAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	handler := middleware.StructuredLogger(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) }))
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/transaction/"+ap, nil))
+	if strings.Contains(buffer.String(), ap) {
+		t.Fatal("tenant transaction access failure logged a full claim code")
+	}
+}

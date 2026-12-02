@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"time"
 
+	"atlas-api/internal/database"
+	"atlas-api/internal/modules/accountselection"
 	"atlas-api/internal/websocket"
 
 	"github.com/hibiken/asynq"
@@ -134,13 +136,21 @@ func (w *WorkerServer) HandleUnfreezeAccount(ctx context.Context, t *asynq.Task)
 	slog.Info("processing unfreezeAccount task", "tenant_id", payload.TenantID, "account_id", payload.Data.AccountID)
 
 	// Update freeze_until to NULL in tenant's schema
-	query := fmt.Sprintf(`UPDATE "%s".account SET freeze_until = NULL, updated_at = NOW() WHERE id = $1`, payload.TenantID)
-	_, err := w.dbPool.Exec(ctx, query, payload.Data.AccountID)
+	tx, err := accountselection.Begin(ctx, w.dbPool, payload.TenantID)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	query := `UPDATE ` + database.TenantTable(payload.TenantID, "account") + ` SET freeze_until = NULL, updated_at = NOW() WHERE id = $1`
+	_, err = tx.Exec(ctx, query, payload.Data.AccountID)
 	if err != nil {
 		_ = w.updateTaskStatus(ctx, payload.TaskID, "FAILED", err.Error())
 		return fmt.Errorf("failed to execute unfreeze account: %w", err)
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
 	return w.updateTaskStatus(ctx, payload.TaskID, "COMPLETED", "")
 }
 
@@ -169,13 +179,21 @@ func (w *WorkerServer) HandleSubsEndDisable(ctx context.Context, t *asynq.Task) 
 	slog.Info("processing subsEndDisableAccount task", "tenant_id", payload.TenantID, "account_id", payload.Data.AccountID)
 
 	// Update status to disable in tenant's schema
-	query := fmt.Sprintf(`UPDATE "%s".account SET status = 'disable', updated_at = NOW() WHERE id = $1`, payload.TenantID)
-	_, err := w.dbPool.Exec(ctx, query, payload.Data.AccountID)
+	tx, err := accountselection.Begin(ctx, w.dbPool, payload.TenantID)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	query := `UPDATE ` + database.TenantTable(payload.TenantID, "account") + ` SET status = 'disable', updated_at = NOW() WHERE id = $1`
+	_, err = tx.Exec(ctx, query, payload.Data.AccountID)
 	if err != nil {
 		_ = w.updateTaskStatus(ctx, payload.TaskID, "FAILED", err.Error())
 		return fmt.Errorf("failed to execute disable account: %w", err)
 	}
 
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
 	return w.updateTaskStatus(ctx, payload.TaskID, "COMPLETED", "")
 }
 
@@ -204,13 +222,23 @@ func (w *WorkerServer) HandleNetflixResetPassword(ctx context.Context, t *asynq.
 
 	var id int64
 	var password string
-	err := w.dbPool.QueryRow(ctx, query, payload.Data.AccountID, payload.Data.Email).Scan(&id, &password)
+	tx, err := accountselection.Begin(ctx, w.dbPool, payload.TenantID)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, query, payload.Data.AccountID, payload.Data.Email).Scan(&id, &password)
 	if err != nil {
 		errMsg := fmt.Sprintf("[%s] Reset Password Netflix dispatch failed for accountId: %d, email: %s. Account or Email not found", payload.TenantID, payload.Data.AccountID, payload.Data.Email)
 		w.logIssue(payload.TenantID, errMsg)
 		return fmt.Errorf("account not found: %w", err)
 	}
 	payload.Data.Password = password
+	// Never hold the capacity lock across WebSocket/network dispatch. The bot's
+	// eventual PATCH independently revalidates the current natural batch boundary.
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
 
 	// 2. Dispatch task via WebSocket Connection Hub
 	_, err = w.wsHub.DispatchTask(ctx, payload.TaskID, payload.TenantID, "netflix", "resetPassword", payload.Data)

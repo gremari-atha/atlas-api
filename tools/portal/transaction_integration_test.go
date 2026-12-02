@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"atlas-api/internal/middleware"
+	"atlas-api/internal/modules/accountselection"
 	"atlas-api/internal/modules/transaction"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -77,9 +78,25 @@ func TestTransactionTenantCannotCreatePortalNamespace(t *testing.T) {
 }
 
 func TestTransactionTrustedPortalEffectsParticipateInCallerTransaction(t *testing.T) {
-	f := newTransactionFixture(t)
+	f := newCapacityFixture(t)
 	ctx := context.Background()
-	request := transaction.PortalCreate{ID: "APAAAAAAAAAAAAAAAAAAAAAAAAAA", Customer: "Synthetic portal buyer", VariantID: 1, ProfileID: 1, Total: 7037, DurationMillis: 7200000}
+	checkout := capacityCheckout(t, f)
+	reserveTx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reserveTx.Rollback(ctx)
+	if _, err := accountselection.Reserve(ctx, reserveTx, "portal_http", checkout, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserveTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var ap string
+	if err := f.pool.QueryRow(ctx, `SELECT ap_id FROM portal_http.portal_checkout WHERE id=$1`, checkout).Scan(&ap); err != nil {
+		t.Fatal(err)
+	}
+	request := transaction.PortalCreate{CheckoutID: checkout, ID: ap, Customer: "Synthetic portal buyer", VariantID: 1, ProfileID: 1, Total: 7037, DurationMillis: 7200000}
 	for _, commit := range []bool{false, true} {
 		tx, err := f.pool.Begin(ctx)
 		if err != nil {

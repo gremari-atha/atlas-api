@@ -12,6 +12,7 @@ import (
 
 	"atlas-api/internal/database"
 	"atlas-api/internal/modules/accountselection"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -32,6 +33,7 @@ type CreateResult struct {
 	Existing    bool
 }
 type PortalCreate struct {
+	CheckoutID     uuid.UUID
 	ID             string
 	Customer       string
 	VariantID      int64
@@ -56,7 +58,7 @@ func CreateLegacyInTx(ctx context.Context, tx pgx.Tx, tenant string, payload Cre
 // CreatePortalInTx is a trusted internal-only entrypoint, never JSON-bound to a
 // tenant/public create endpoint. CP07 calls it once within checkout finalization.
 func CreatePortalInTx(ctx context.Context, tx pgx.Tx, tenant string, input PortalCreate) (CreateResult, error) {
-	if !portalIDPattern.MatchString(input.ID) || input.Customer == "" || input.ProfileID <= 0 || input.VariantID <= 0 || input.Total < 1 || input.Total > 10000000 || input.DurationMillis <= 0 || input.DurationMillis > math.MaxInt64/int64(time.Millisecond) {
+	if input.CheckoutID == uuid.Nil || !portalIDPattern.MatchString(input.ID) || input.Customer == "" || input.ProfileID <= 0 || input.VariantID <= 0 || input.Total < 1 || input.Total > 10000000 || input.DurationMillis <= 0 || input.DurationMillis > math.MaxInt64/int64(time.Millisecond) {
 		return CreateResult{}, errors.New("invalid trusted portal create")
 	}
 	payload := CreateTransactionPayload{ID: input.ID, Customer: input.Customer, Platform: "portal", Items: []CreateTransactionItem{{ProductVariantID: input.VariantID, AccountProfileID: &input.ProfileID, Price: &input.Total}}}
@@ -65,8 +67,7 @@ func CreatePortalInTx(ctx context.Context, tx pgx.Tx, tenant string, input Porta
 
 func createInTx(ctx context.Context, tx pgx.Tx, tenant string, payload CreateTransactionPayload, portal *PortalCreate) (CreateResult, error) {
 	result := CreateResult{Users: []UserInfo{}, Failures: []SelectionFailure{}}
-	var owner string
-	if err := tx.QueryRow(ctx, `SELECT id FROM master.tenant WHERE id=$1 FOR UPDATE`, tenant).Scan(&owner); err != nil {
+	if err := accountselection.LockTenant(ctx, tx, tenant); err != nil {
 		return result, err
 	}
 	if payload.ID != "" {
@@ -82,6 +83,16 @@ func createInTx(ctx context.Context, tx pgx.Tx, tenant string, payload CreateTra
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return result, err
+		}
+	}
+	if portal != nil {
+		var own bool
+		if err := tx.QueryRow(ctx, `SELECT c.holds_capacity AND c.ap_id=$2 AND r.state='held' AND r.profile_id=$3 AND r.variant_id=$4
+			FROM `+database.TenantTable(tenant, "portal_checkout")+` c JOIN `+database.TenantTable(tenant, "portal_reservation")+` r ON r.checkout_id=c.id WHERE c.id=$1 FOR UPDATE OF c,r`, portal.CheckoutID, portal.ID, portal.ProfileID, portal.VariantID).Scan(&own); err != nil {
+			return result, err
+		}
+		if !own {
+			return result, ErrUnavailable
 		}
 	}
 	id := payload.ID
@@ -124,6 +135,26 @@ func createInTx(ctx context.Context, tx pgx.Tx, tenant string, payload CreateTra
 				continue
 			}
 			profileID = *item.AccountProfileID
+			if portal == nil {
+				if err := accountselection.CheckNormal(ctx, tx, tenant, profileID); err != nil {
+					if errors.Is(err, accountselection.ErrReservedCapacity) {
+						result.Failures = append(result.Failures, SelectionFailure{"NOT_AVAILABLE", item.ProductVariantID, "-"})
+						continue
+					}
+					return result, err
+				}
+			}
+			if portal != nil {
+				// Our held unit is replaced, not counted twice. Other held units
+				// still constrain capacity; never steal another checkout's slot.
+				var fits bool
+				if err := tx.QueryRow(ctx, `SELECT $2::int+(SELECT count(*) FROM `+database.TenantTable(tenant, "portal_reservation")+` WHERE profile_id=$1 AND state='held')<=$3::int`, profileID, count, maxUsers).Scan(&fits); err != nil {
+					return result, err
+				}
+				if !fits {
+					return result, ErrUnavailable
+				}
+			}
 		} else {
 			candidate, err := accountselection.Select(ctx, tx, tenant, item.ProductVariantID)
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -132,6 +163,10 @@ func createInTx(ctx context.Context, tx pgx.Tx, tenant string, payload CreateTra
 			}
 			if err != nil {
 				return result, err
+			}
+			if candidate.Status == "reserved" {
+				result.Failures = append(result.Failures, SelectionFailure{"COOLDOWN", item.ProductVariantID, candidate.ProductName})
+				continue
 			}
 			if candidate.Status == "cooldown" {
 				result.Failures = append(result.Failures, SelectionFailure{"COOLDOWN", item.ProductVariantID, candidate.ProductName})
@@ -197,5 +232,10 @@ func createInTx(ctx context.Context, tx pgx.Tx, tenant string, payload CreateTra
 	}
 	sale.Items = items
 	result.Transaction = &sale
+	if portal != nil {
+		if err := accountselection.EndReservation(ctx, tx, tenant, portal.CheckoutID, "consumed", "fulfilled"); err != nil {
+			return result, err
+		}
+	}
 	return result, nil
 }

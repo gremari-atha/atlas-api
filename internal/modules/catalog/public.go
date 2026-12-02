@@ -75,9 +75,9 @@ func scanItem(row pgx.Row) (Item, error) {
 }
 
 func available(ctx context.Context, tx pgx.Tx, tenant string, variant int64) (bool, error) {
-	// CP05 extends this shared selector with held reservations before checkout
-	// can be enabled. Quote only observes; it never reserves/inserts a user.
-	candidate, err := accountselection.Select(ctx, tx, tenant, variant)
+	// Read-only snapshot observation, including held occupancy. Purchases must
+	// recheck under the tenant lock; quotes never authorize/reserve a unit.
+	candidate, err := accountselection.Observe(ctx, tx, tenant, variant)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -123,15 +123,6 @@ func (s *Store) Catalog(ctx context.Context, tenant string, page, limit int) ([]
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return nil, 0, classify(err)
-	}
-	variants := make([]int64, 0, len(items))
-	for _, item := range items {
-		variants = append(variants, item.variantID)
-	}
-	// Shared selector locks variants; acquire them in the same canonical order
-	// as normal multi-item generation to avoid cross-listing lock inversions.
-	if err := accountselection.LockVariants(ctx, tx, tenant, variants); err != nil {
 		return nil, 0, classify(err)
 	}
 	for i := range items {

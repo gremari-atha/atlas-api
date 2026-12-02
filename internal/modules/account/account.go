@@ -63,6 +63,7 @@ type ProductInfo struct {
 }
 
 type ProfileInfo struct {
+	*accountselection.ProfileCapacity
 	ID            int64      `json:"id,string"`
 	Name          string     `json:"name"`
 	MaxUser       int        `json:"max_user"`
@@ -516,6 +517,14 @@ func (h *AccountHandler) FindOne(w http.ResponseWriter, r *http.Request) {
 		a.Profile = []ProfileInfo{}
 	}
 
+	for i := range a.Profile {
+		capacity, err := accountselection.ReadProfileCapacity(r.Context(), h.dbPool, tenantID, a.Profile[i].ID)
+		if err != nil {
+			response.Error(w, 503, "capacity projection unavailable")
+			return
+		}
+		a.Profile[i].ProfileCapacity = capacity
+	}
 	a.Status = h.CalculateAccountStatus(a.Status, a.Profile)
 
 	// Get modifiers
@@ -578,6 +587,10 @@ func (h *AccountHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if err := accountselection.LockTenant(r.Context(), tx, tenantID); err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
 
 	// Check if already exists
 	var count int
@@ -670,24 +683,32 @@ func (h *AccountHandler) Update(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	payload := middleware.GetBody[UpdateAccountPayload](r)
 
-	// Fetch current state
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	// Fetch current state only after the capacity lock.
 	var currentStatus string
 	var currentExpiry time.Time
 	var currentBatchEnd *time.Time
-	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
+	err = tx.QueryRow(r.Context(), fmt.Sprintf(`
 		SELECT status, subscription_expiry, batch_end_date FROM "%s".account WHERE id = $1
 	`, tenantID), id).Scan(&currentStatus, &currentExpiry, &currentBatchEnd)
 	if err != nil {
 		response.Error(w, http.StatusNotFound, fmt.Sprintf("account dengan id: %d tidak ditemukan", id), err)
 		return
 	}
-
-	tx, err := h.dbPool.Begin(r.Context())
-	if err != nil {
-		response.Error(w, http.StatusInternalServerError, "failed to start transaction", err)
-		return
+	// Existing bot reset callback after the stored batch boundary is natural
+	// lifecycle, not an admin request to shorten/replace a still-live batch.
+	naturalReset := currentBatchEnd != nil && !currentBatchEnd.After(time.Now()) && payload.Status != nil && *payload.Status == "ready" && payload.AccountPassword != nil && payload.EmailID == nil && payload.ProductVariantID == nil && payload.BatchStartDate == nil && payload.BatchEndDate == nil && payload.SubscriptionExpiry == nil
+	if !naturalReset && (payload.AccountPassword != nil || payload.EmailID != nil || payload.ProductVariantID != nil || payload.Status != nil || payload.BatchStartDate != nil || payload.BatchEndDate != nil || payload.SubscriptionExpiry != nil) {
+		if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "account", id); err != nil {
+			accountselection.WriteGuardError(w, err, "account has portal reservations")
+			return
+		}
 	}
-	defer tx.Rollback(r.Context())
 
 	// Dynamically build update query
 	query := fmt.Sprintf(`UPDATE "%s".account SET `, tenantID)
@@ -843,23 +864,26 @@ func (h *AccountHandler) UpdateModifier(w http.ResponseWriter, r *http.Request) 
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	payload := middleware.GetBody[UpdateModifierPayload](r)
 
-	// Fetch current details
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "account", id); err != nil {
+		accountselection.WriteGuardError(w, err, "account has portal reservations")
+		return
+	}
+	// Fetch current details after lock.
 	var expiry time.Time
 	var batchEnd *time.Time
-	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
+	err = tx.QueryRow(r.Context(), fmt.Sprintf(`
 		SELECT subscription_expiry, batch_end_date FROM "%s".account WHERE id = $1
 	`, tenantID), id).Scan(&expiry, &batchEnd)
 	if err != nil {
 		response.Error(w, http.StatusNotFound, fmt.Sprintf("account dengan id: %d tidak ditemukan", id), err)
 		return
 	}
-
-	tx, err := h.dbPool.Begin(r.Context())
-	if err != nil {
-		response.Error(w, http.StatusInternalServerError, "failed to start transaction", err)
-		return
-	}
-	defer tx.Rollback(r.Context())
 
 	var modsToRegister []CreateModNested
 	var modsToRemove []string
@@ -939,23 +963,26 @@ func (h *AccountHandler) Freeze(w http.ResponseWriter, r *http.Request) {
 	tenantID := uCtx.TenantID
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	payload := middleware.GetBody[FreezePayload](r)
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "account", id); err != nil {
+		accountselection.WriteGuardError(w, err, "account has portal reservations")
+		return
+	}
 
 	// Validate account existence
 	var count int
-	_ = h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`SELECT COUNT(*) FROM "%s".account WHERE id = $1`, tenantID), id).Scan(&count)
+	_ = tx.QueryRow(r.Context(), fmt.Sprintf(`SELECT COUNT(*) FROM "%s".account WHERE id = $1`, tenantID), id).Scan(&count)
 	if count == 0 {
 		response.Error(w, http.StatusNotFound, "account not found")
 		return
 	}
 
 	freezeUntil := time.Now().Add(time.Duration(payload.Duration) * time.Millisecond)
-
-	tx, err := h.dbPool.Begin(r.Context())
-	if err != nil {
-		response.Error(w, http.StatusInternalServerError, "failed to start transaction", err)
-		return
-	}
-	defer tx.Rollback(r.Context())
 
 	// 1. Update account status to frozen
 	_, err = tx.Exec(r.Context(), fmt.Sprintf(`
@@ -1001,21 +1028,20 @@ func (h *AccountHandler) Unfreeze(w http.ResponseWriter, r *http.Request) {
 	uCtx, _ := middleware.GetUserContext(r.Context())
 	tenantID := uCtx.TenantID
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
 
 	// Validate account existence
 	var count int
-	_ = h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`SELECT COUNT(*) FROM "%s".account WHERE id = $1`, tenantID), id).Scan(&count)
+	_ = tx.QueryRow(r.Context(), fmt.Sprintf(`SELECT COUNT(*) FROM "%s".account WHERE id = $1`, tenantID), id).Scan(&count)
 	if count == 0 {
 		response.Error(w, http.StatusNotFound, "account not found")
 		return
 	}
-
-	tx, err := h.dbPool.Begin(r.Context())
-	if err != nil {
-		response.Error(w, http.StatusInternalServerError, "failed to start transaction", err)
-		return
-	}
-	defer tx.Rollback(r.Context())
 
 	// 1. Clear freeze_until
 	_, err = tx.Exec(r.Context(), fmt.Sprintf(`
@@ -1055,6 +1081,14 @@ func (h *AccountHandler) Remove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if err := accountselection.LockTenant(r.Context(), tx, tenantID); err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "account", id); err != nil {
+		accountselection.WriteGuardError(w, err, "account has portal reservations")
+		return
+	}
 
 	// Delete from account (triggers cascade on profiles, users, modifiers)
 	res, err := tx.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".account WHERE id = $1`, tenantID), id)
@@ -1389,6 +1423,15 @@ func (h *AccountHandler) FindAllProfiles(w http.ResponseWriter, r *http.Request)
 		profiles = append(profiles, pr)
 	}
 
+	rows.Close()
+	for i := range profiles {
+		capacity, err := accountselection.ReadProfileCapacity(r.Context(), h.dbPool, tenantID, profiles[i].ID)
+		if err != nil {
+			response.Error(w, 503, "capacity projection unavailable")
+			return
+		}
+		profiles[i].ProfileCapacity = capacity
+	}
 	response.JSON(w, http.StatusOK, response.NewPaginationResponse(profiles, total, page, limit))
 }
 
@@ -1407,6 +1450,12 @@ func (h *AccountHandler) FindOneProfile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	capacity, err := accountselection.ReadProfileCapacity(r.Context(), h.dbPool, tenantID, id)
+	if err != nil {
+		response.Error(w, 503, "capacity projection unavailable")
+		return
+	}
+	pr.ProfileCapacity = capacity
 	response.JSON(w, http.StatusOK, pr)
 }
 
@@ -1415,16 +1464,22 @@ func (h *AccountHandler) CreateProfile(w http.ResponseWriter, r *http.Request) {
 	tenantID := uCtx.TenantID
 	payload := middleware.GetBody[CreateProfilePayload](r)
 
-	// Validate account existence
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	// Validate account existence after capacity lock.
 	var count int
-	_ = h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`SELECT COUNT(*) FROM "%s".account WHERE id = $1`, tenantID), payload.AccountID).Scan(&count)
+	_ = tx.QueryRow(r.Context(), fmt.Sprintf(`SELECT COUNT(*) FROM "%s".account WHERE id = $1`, tenantID), payload.AccountID).Scan(&count)
 	if count == 0 {
 		response.Error(w, http.StatusBadRequest, "associated account not found")
 		return
 	}
 
 	var pr ProfileInfo
-	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
+	err = tx.QueryRow(r.Context(), fmt.Sprintf(`
 		INSERT INTO "%s".account_profile (name, max_user, allow_generate, account_id, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, NOW(), NOW())
 		RETURNING id, name, max_user, allow_generate, metadata, account_id, created_at, updated_at
@@ -1436,6 +1491,10 @@ func (h *AccountHandler) CreateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := tx.Commit(r.Context()); err != nil {
+		response.Error(w, 500, "failed to commit profile")
+		return
+	}
 	response.JSON(w, http.StatusCreated, pr)
 }
 
@@ -1451,6 +1510,14 @@ func (h *AccountHandler) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if err := accountselection.LockTenant(r.Context(), tx, tenantID); err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	if err := accountselection.GuardProfileChange(r.Context(), tx, tenantID, id, payload.MaxUser, payload.AllowGenerate); err != nil {
+		accountselection.WriteGuardError(w, err, "profile has portal reservations")
+		return
+	}
 
 	// Build update query
 	query := fmt.Sprintf(`UPDATE "%s".account_profile SET `, tenantID)
@@ -1508,7 +1575,17 @@ func (h *AccountHandler) RemoveProfile(w http.ResponseWriter, r *http.Request) {
 	tenantID := uCtx.TenantID
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 
-	res, err := h.dbPool.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".account_profile WHERE id = $1`, tenantID), id)
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "profile", id); err != nil {
+		accountselection.WriteGuardError(w, err, "profile has portal reservations")
+		return
+	}
+	res, err := tx.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".account_profile WHERE id = $1`, tenantID), id)
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, "failed to delete profile", err)
 		return
@@ -1519,6 +1596,10 @@ func (h *AccountHandler) RemoveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := tx.Commit(r.Context()); err != nil {
+		response.Error(w, 500, "failed to commit profile removal")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1647,6 +1728,10 @@ func (h *AccountHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if err := accountselection.LockTenant(r.Context(), tx, tenantID); err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
 
 	var finalProfileID int64
 	var finalAccountID int64
@@ -1683,6 +1768,10 @@ func (h *AccountHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if candidate.Status == "reserved" {
+			response.Error(w, 409, "capacity reserved by portal checkout")
+			return
+		}
 		if candidate.Status == "cooldown" {
 			response.Error(w, http.StatusBadRequest, "All accounts are currently in cooldown")
 			return
@@ -1692,6 +1781,10 @@ func (h *AccountHandler) CreateUser(w http.ResponseWriter, r *http.Request) {
 		finalAccountID = candidate.AccountID
 	}
 
+	if err := accountselection.CheckNormal(r.Context(), tx, tenantID, finalProfileID); err != nil {
+		accountselection.WriteGuardError(w, err, "capacity reserved by portal checkout")
+		return
+	}
 	// Fetch the variant duration for finalProfileID
 	var durationMs int64
 	err = tx.QueryRow(r.Context(), fmt.Sprintf(`
@@ -1859,6 +1952,24 @@ func (h *AccountHandler) UpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if err := accountselection.LockTenant(r.Context(), tx, tenantID); err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	if payload.Status != nil && *payload.Status == "active" {
+		var profile int64
+		var status string
+		if err := tx.QueryRow(r.Context(), fmt.Sprintf(`SELECT account_profile_id,status FROM "%s".account_user WHERE id=$1`, tenantID), id).Scan(&profile, &status); err != nil {
+			response.Error(w, 404, "user not found")
+			return
+		}
+		if status != "active" {
+			if err := accountselection.CheckNormal(r.Context(), tx, tenantID, profile); err != nil {
+				accountselection.WriteGuardError(w, err, "capacity reserved by portal checkout")
+				return
+			}
+		}
+	}
 
 	// Build update query
 	query := fmt.Sprintf(`UPDATE "%s".account_user SET `, tenantID)
@@ -1971,6 +2082,10 @@ func (h *AccountHandler) RemoveUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if err := accountselection.LockTenant(r.Context(), tx, tenantID); err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
 
 	// Fetch account_id first
 	var accountID int64

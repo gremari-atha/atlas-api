@@ -465,7 +465,17 @@ func (h *ProductHandler) RemoveProduct(w http.ResponseWriter, r *http.Request) {
 	tenantID := uCtx.TenantID
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 
-	res, err := h.dbPool.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".product WHERE id = $1`, tenantID), id)
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "product", id); err != nil {
+		accountselection.WriteGuardError(w, err, "product has portal reservations")
+		return
+	}
+	res, err := tx.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".product WHERE id = $1`, tenantID), id)
 	if err != nil {
 		slog.Error("failed to delete product", "err", err)
 		response.Error(w, http.StatusInternalServerError, "failed to delete product", err)
@@ -477,6 +487,10 @@ func (h *ProductHandler) RemoveProduct(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := tx.Commit(r.Context()); err != nil {
+		response.Error(w, 500, "failed to commit product removal")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -636,6 +650,16 @@ func (h *ProductHandler) UpdateVariant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback(r.Context())
+	if err := accountselection.LockTenant(r.Context(), tx, tenantID); err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	if payload.Cooldown != nil || payload.Interval != nil {
+		if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "variant", id); err != nil {
+			accountselection.WriteGuardError(w, err, "variant has portal reservations")
+			return
+		}
+	}
 
 	// Build update query
 	query := fmt.Sprintf(`UPDATE "%s".product_variant SET `, tenantID)
@@ -714,7 +738,17 @@ func (h *ProductHandler) RemoveVariant(w http.ResponseWriter, r *http.Request) {
 	tenantID := uCtx.TenantID
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 
-	res, err := h.dbPool.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".product_variant WHERE id = $1`, tenantID), id)
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "variant", id); err != nil {
+		accountselection.WriteGuardError(w, err, "variant has portal reservations")
+		return
+	}
+	res, err := tx.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".product_variant WHERE id = $1`, tenantID), id)
 	if err != nil {
 		slog.Error("failed to delete product variant", "err", err)
 		response.Error(w, http.StatusInternalServerError, "failed to delete variant", err)
@@ -726,6 +760,10 @@ func (h *ProductHandler) RemoveVariant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := tx.Commit(r.Context()); err != nil {
+		response.Error(w, 500, "failed to commit variant removal")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

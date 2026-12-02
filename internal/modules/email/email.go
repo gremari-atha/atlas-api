@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"atlas-api/internal/middleware"
+	"atlas-api/internal/modules/accountselection"
 	"atlas-api/internal/response"
 	"atlas-api/internal/scheduler"
 
@@ -275,9 +276,21 @@ func (h *EmailHandler) UpdateEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify target exists
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if payload.Email != nil {
+		if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "email", id); err != nil {
+			accountselection.WriteGuardError(w, err, "mailbox has portal reservations")
+			return
+		}
+	}
+	// Verify target exists after lock.
 	var dummy int
-	err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`SELECT 1 FROM "%s".email WHERE id = $1`, tenantID), id).Scan(&dummy)
+	err = tx.QueryRow(r.Context(), fmt.Sprintf(`SELECT 1 FROM "%s".email WHERE id = $1`, tenantID), id).Scan(&dummy)
 	if err != nil {
 		response.Error(w, http.StatusNotFound, fmt.Sprintf("email dengan id: %d tidak ditemukan", id), err)
 		return
@@ -312,13 +325,17 @@ func (h *EmailHandler) UpdateEmail(w http.ResponseWriter, r *http.Request) {
 	query += fmt.Sprintf("WHERE id = $%d", argIdx)
 	args = append(args, id)
 
-	_, err = h.dbPool.Exec(r.Context(), query, args...)
+	_, err = tx.Exec(r.Context(), query, args...)
 	if err != nil {
 		slog.Error("failed to update email", "tenant", tenantID, "id", id, "err", err)
 		response.Error(w, http.StatusInternalServerError, "failed to update email", err)
 		return
 	}
 
+	if err := tx.Commit(r.Context()); err != nil {
+		response.Error(w, 500, "failed to commit email update")
+		return
+	}
 	var em Email
 	_ = h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`
 		SELECT id, email, password, created_at, updated_at 
@@ -333,7 +350,17 @@ func (h *EmailHandler) RemoveEmail(w http.ResponseWriter, r *http.Request) {
 	tenantID := uCtx.TenantID
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 
-	res, err := h.dbPool.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".email WHERE id = $1`, tenantID), id)
+	tx, err := accountselection.Begin(r.Context(), h.dbPool, tenantID)
+	if err != nil {
+		response.Error(w, 503, "capacity unavailable")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	if err := accountselection.GuardHeld(r.Context(), tx, tenantID, "email", id); err != nil {
+		accountselection.WriteGuardError(w, err, "mailbox has portal reservations")
+		return
+	}
+	res, err := tx.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".email WHERE id = $1`, tenantID), id)
 	if err != nil {
 		slog.Error("failed to delete email", "tenant", tenantID, "id", id, "err", err)
 		response.Error(w, http.StatusInternalServerError, "failed to delete email", err)
@@ -345,6 +372,10 @@ func (h *EmailHandler) RemoveEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := tx.Commit(r.Context()); err != nil {
+		response.Error(w, 500, "failed to commit email removal")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 

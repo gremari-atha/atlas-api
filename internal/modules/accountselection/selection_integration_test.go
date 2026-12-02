@@ -75,6 +75,17 @@ func newFixture(t *testing.T) *fixture {
 		INSERT INTO product_variant (name, duration, interval, cooldown, base_price, product_id)
 		VALUES ('Variant', 3600000, 3600000, 0, 10000, 1)`)
 	f.exec(f.migration("000015_account_fill_method.up.sql"))
+	// The selector now observes real held reservations. Use the actual control
+	// schema even in no-held legacy fixtures, not a stub reservation table.
+	for _, name := range []string{"000007_email_forward", "000016_portal", "000017_media_ready_references"} {
+		var lines []string
+		for _, line := range strings.Split(f.migration(name+".up.sql"), "\n") {
+			if !strings.HasPrefix(line, "SELECT create_hypertable") && !strings.HasPrefix(line, "SELECT add_retention_policy") {
+				lines = append(lines, line)
+			}
+		}
+		f.exec(strings.Join(lines, "\n"))
+	}
 	f.exec(`INSERT INTO email (email, password) VALUES ('a@test.invalid', 'secret'), ('b@test.invalid', 'secret');
 		INSERT INTO account (account_password, subscription_expiry, status, email_id, product_variant_id)
 		VALUES ('secret', NOW() + INTERVAL '1 year', 'ready', 1, 1), ('secret', NOW() + INTERVAL '1 year', 'ready', 2, 1);

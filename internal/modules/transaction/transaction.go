@@ -3,6 +3,7 @@ package transaction
 import (
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"atlas-api/internal/middleware"
+	"atlas-api/internal/modules/accountselection"
 	"atlas-api/internal/response"
 
 	"github.com/go-chi/chi/v5"
@@ -635,6 +637,10 @@ func (h *TransactionHandler) CreateTransaction(w http.ResponseWriter, r *http.Re
 
 	result, err := CreateLegacyInTx(r.Context(), tx, tenantID, payload)
 	if err != nil {
+		if errors.Is(err, accountselection.ErrReservedCapacity) {
+			response.Error(w, 409, "capacity reserved by portal checkout")
+			return
+		}
 		response.Error(w, 500, "failed to create transaction")
 		return
 	}

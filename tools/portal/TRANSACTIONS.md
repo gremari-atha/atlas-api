@@ -8,18 +8,20 @@ Two trusted in-process APIs accept context, **caller-owned pgx.Tx**, tenant ID:
 
 Neither commits, starts goroutines, emits external messages, nor retries a SQL
 effect. Caller **must rollback on error**, commit only after all related required
-effects succeeded. Portal caller will add checkout/access/reservation state in
-the same transaction (CP07); don't commit a user first and finalize separately.
+effects succeeded. CP05 consumes the bound reservation in this operation; portal
+caller must add ready/access/attempt state in the same transaction (CP07). Don't
+commit a user first and finalize separately.
 
 `CreateResult` has Transaction pointer, Users, typed SelectionFailure list and
 Existing flag. No transaction + selection failures is a handled business result,
 not successful fulfillment. SQL errors are errors, not NOT_AVAILABLE wrappers.
 Required user/account-batch/transaction/item write failure aborts all effects.
 Tenant row lock then canonical variant locks serialize capacity/idempotency.
-Broader normal writer guards/held occupancy are CP05; no live checkout yet.
+Broader normal writer guards/held occupancy are now CP05; no live checkout yet.
 
-PortalCreate is **not** an HTTP request DTO: AP ID, customer, variant/profile IDs,
-final Notipay total and snapshot duration milliseconds. Validates namespace,
+PortalCreate is **not** an HTTP request DTO: CheckoutID, AP ID, customer,
+variant/profile IDs, final Notipay total and snapshot duration milliseconds. The
+AP must match its own held checkout/profile/variant (CP05). Validates namespace,
 single item, positive channel total/duration, actual profile variant/eligibility.
 Current variant price/duration cannot overwrite trusted charged snapshot values.
 Existing AP ID returns ErrExistingPortalTransaction, never calls create again;

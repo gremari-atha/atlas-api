@@ -70,9 +70,10 @@ Recompute at checkout inside its authoritative transaction; hash is not a signed
 authorization to charge an arbitrary supplied amount.
 
 Catalog uses consistent DB view and shared normal selection seam, not raw
-allow_generate/statistics. Variant locks ordered canonically for multi-item
-pages. CP05 must extend shared selection with reservations before checkout is
-enabled. No held-capacity support is claimed by CP03 alone.
+allow_generate/statistics. CP05 added held occupancy and a read-only Observe
+entrypoint: no mutation locks after the catalog snapshot, no claim of capacity
+ownership. Purchases recheck under tenant lock; see [CAPACITY.md](CAPACITY.md).
+No held-capacity support is claimed by historical CP03 alone.
 
 Only new public/tenant portal and promo routes feature-gated through existing
 portal registration; typed product changes are additive to existing management.

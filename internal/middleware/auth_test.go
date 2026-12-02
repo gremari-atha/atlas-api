@@ -4,11 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
 	"time"
 
-	"atlas-api/internal/config"
+	"atlas-api/internal/testenv"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -21,14 +20,8 @@ const (
 )
 
 func TestAuthMiddleware(t *testing.T) {
-	// Load environment variables for the test
-	config.LoadEnv("../../.env")
-
-	// Initialize database connection for TenantAuth credential lookup
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
-		dbURL = "postgres://admin:admin123@localhost:5432/atlas?sslmode=disable"
-	}
+	// Tests must never load application credentials or fall back to a live DB.
+	dbURL := testenv.DatabaseURL(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 

@@ -1,0 +1,28 @@
+services:
+  database:
+    image: timescale/timescaledb-ha:pg18@sha256:8b625f31f0cc3cd924b78d74e5ee4181d32d23a6f0b8fc3a64f28cbfd3c4a89a
+    environment:
+      POSTGRES_USER: portal_test
+      POSTGRES_PASSWORD: portal_test_synthetic_only
+      POSTGRES_DB: atlas_portal_test
+      PGDATA: /home/postgres/pgdata/data
+    tmpfs:
+      - /home/postgres/pgdata:uid=1000,gid=1000
+    ports:
+      - "127.0.0.1::5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U portal_test -d atlas_portal_test"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+  redis:
+    image: redis:8-trixie@sha256:027002f3d4161eb427643e0cc71023b582fb461c6199e699f46db843f0b39fb1
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs: ["/data"]
+    ports:
+      - "127.0.0.1::6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

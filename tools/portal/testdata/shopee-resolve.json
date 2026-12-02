@@ -1,0 +1,4 @@
+{
+  "request": {"platform":"Shopee","items":[{"name":"example ITEM","variant":" 30 DAYS "},{"name":"No variant","variant":" "},{"name":"Missing"}]},
+  "response": [{"id":"1","name":"example ITEM","variant":"30 DAYS","product_variant_id":"1","isFound":true},{"id":"2","name":"No variant","product_variant_id":"1","isFound":true},{"name":"Missing","isFound":false}]
+}

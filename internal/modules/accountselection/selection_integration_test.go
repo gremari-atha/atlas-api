@@ -18,6 +18,7 @@ import (
 	"atlas-api/internal/modules/accountselection"
 	"atlas-api/internal/modules/product"
 	"atlas-api/internal/modules/transaction"
+	"atlas-api/internal/testenv"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
@@ -37,10 +38,7 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	url := os.Getenv("ATLAS_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("set ATLAS_TEST_DATABASE_URL to run database integration tests")
-	}
+	url := testenv.DatabaseURL(t)
 	f := &fixture{t: t, schema: fmt.Sprintf("fill_test_%d", time.Now().UnixNano())}
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {

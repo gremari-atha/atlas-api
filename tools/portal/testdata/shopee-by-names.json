@@ -1,0 +1,4 @@
+{
+  "request": {"platform":"Shopee","names":["Example item","example item","No variant","Missing"]},
+  "response": [{"id":"1","name":"Example item","product_variant_id":"1","isFound":true},{"name":"example item","isFound":false},{"id":"2","name":"No variant","product_variant_id":"1","isFound":true},{"name":"Missing","isFound":false}]
+}

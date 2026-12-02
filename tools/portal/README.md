@@ -1,0 +1,57 @@
+# Disposable Atlas Portal integration harness
+
+Run from `atlas-api`:
+
+```bash
+python3 -m unittest discover -s tools/portal -p 'test_*.py'
+python3 tools/portal/stack.py
+```
+
+The stack command owns a unique `atlas-portal-test-*` Compose project. It uses
+digest-pinned **PostgreSQL18/TimescaleDB and Redis8**, matching the source infra
+target. Database/Redis data are tmpfs, host ports are random loopback-only ports,
+Redis uses DB15, and no existing containers, volumes, queues or application `.env`
+files are used. Compose receives `--env-file /dev/null`. On completion (including
+failure), only that invocation's project is removed. Do not use the workspace's
+deployment Compose file for these tests.
+
+The migrator is built from the current source and run from an owned temporary
+directory under `/tmp/opencode`, with only a `migrations` symlink. This matters
+because the existing CLI loads `.env` from its working directory.
+
+`stack.py` starts a loopback Notipay HTTP contract fixture and calls `gate.py`
+with explicit `TEST_DATABASE_URL`, `TEST_REDIS_URL`, `TEST_NOTIPAY_ORIGIN`. Direct
+gate invocation requires all three. Missing/unsafe targets, unavailable services,
+failed Go tests/build/vet, or **any skipped test** fail the command. Do not pass
+production credentials, standard DB/Redis ports or remotely hosted services.
+
+The required suite runs `go test -p=1 -race -count=1 -json ./...`, `go vet ./...` and
+`go build ./cmd/server ./cmd/migrate`. Legacy integration fixtures receive
+`ATLAS_TEST_DATABASE_URL` and `ATLAS_REQUIRE_INTEGRATION=1`; they never load `.env`
+or use `DATABASE_URL` as a fallback. Ordinary `go test ./...` without explicit
+integration env may skip DB fixtures; that is **not** the required gate.
+
+Package execution is serial (`-p=1`) because existing selection fixtures briefly
+register partial schemas that must not be enumerated by the migration CLI test.
+Concurrency inside tests is unchanged; `-race` and concurrent writer tests remain
+enabled. Future per-package database isolation can remove this package ordering.
+
+CP00 integration checks actual TimescaleDB extension/hypertables, production
+tenant HTTP provisioning, CLI tenant migration replay, and synthetic Shopee
+resolve/by-names golden fixtures. Existing accountselection fixtures still omit
+hypertable statements for focused capacity tests; the CP00 schema test runs real
+migrations without filtering them. Later checkpoints must add old-schema upgrade,
+portal HTTP, worker and browser coverage rather than infer it from CP00.
+
+Notipay fixture coverage currently includes authenticated qris_payload
+create/read, principal + synthetic unique37, stable intent replay and changed
+intent409. It generates **no payable QR** and contacts no provider. It does not yet
+implement signed event delivery, persistence across fixture restart, or injected
+timeout/replay cases: those belong to CP06/07. The fixture contract is based on
+sibling `atlas-notipay/docs/{payment-api.md,webhooks.md,openapi.yaml}`, not a proof
+of live provider payments. No fake test endpoint is added to the production API.
+
+The harness currently covers API baseline only. Dashboard test/build/typecheck
+commands run separately from `atlas-dashboard` (`bun run test`, `bun run build`,
+`bun x --no-install tsc --noEmit`). HTTPS proxy and browser composition are added
+when their production components exist (CP10–12).

@@ -2,6 +2,7 @@ package product
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 
 	"atlas-api/internal/middleware"
 	"atlas-api/internal/modules/accountselection"
+	"atlas-api/internal/modules/catalog"
 	"atlas-api/internal/response"
 
 	"github.com/go-chi/chi/v5"
@@ -63,14 +65,15 @@ type ProductVariant struct {
 }
 
 type PlatformProduct struct {
-	ID               int64           `json:"id,string"`
-	Platform         string          `json:"platform"`
-	Name             string          `json:"name"`
-	Variant          *string         `json:"variant"`
-	ProductVariantID int64           `json:"product_variant_id,string"`
-	CreatedAt        time.Time       `json:"created_at"`
-	UpdatedAt        time.Time       `json:"updated_at"`
-	ProductVariant   *ProductVariant `json:"product_variant,omitempty"`
+	Portal           *catalog.Listing `json:"portal,omitempty"`
+	ID               int64            `json:"id,string"`
+	Platform         string           `json:"platform"`
+	Name             string           `json:"name"`
+	Variant          *string          `json:"variant"`
+	ProductVariantID int64            `json:"product_variant_id,string"`
+	CreatedAt        time.Time        `json:"created_at"`
+	UpdatedAt        time.Time        `json:"updated_at"`
+	ProductVariant   *ProductVariant  `json:"product_variant,omitempty"`
 }
 
 // Payloads
@@ -119,17 +122,19 @@ type UpdateVariantPayload struct {
 }
 
 type CreatePlatformProductPayload struct {
-	Platform         string  `json:"platform" validate:"required"`
-	Name             string  `json:"name" validate:"required"`
-	Variant          *string `json:"variant"`
-	ProductVariantID int64   `json:"product_variant_id,string" validate:"required"`
+	Portal           *catalog.Listing `json:"portal"`
+	Platform         string           `json:"platform" validate:"required"`
+	Name             string           `json:"name" validate:"required"`
+	Variant          *string          `json:"variant"`
+	ProductVariantID int64            `json:"product_variant_id,string" validate:"required"`
 }
 
 type UpdatePlatformProductPayload struct {
-	Platform         *string        `json:"platform"`
-	Name             *string        `json:"name"`
-	Variant          NullableString `json:"variant"`
-	ProductVariantID *int64         `json:"product_variant_id,string"`
+	Portal           *catalog.Listing `json:"portal"`
+	Platform         *string          `json:"platform"`
+	Name             *string          `json:"name"`
+	Variant          NullableString   `json:"variant"`
+	ProductVariantID *int64           `json:"product_variant_id,string"`
 }
 
 type ResolveItem struct {
@@ -200,9 +205,16 @@ func (h *ProductHandler) RegisterRoutes(r chi.Router, auth *middleware.AuthMiddl
 		r.With(middleware.ValidateBody[ResolvePayload]()).Post("/resolve", h.Resolve)
 		r.With(middleware.ValidateBody[ByNamesPayload]()).Post("/by-names", h.ByNames)
 		r.Get("/{id}", h.FindOnePlatformProduct)
-		r.With(middleware.ValidateBody[CreatePlatformProductPayload]()).Post("/", h.CreatePlatformProduct)
-		r.With(middleware.ValidateBody[UpdatePlatformProductPayload]()).Patch("/{id}", h.UpdatePlatformProduct)
+		r.With(platformBodyLimit, middleware.ValidateBody[CreatePlatformProductPayload]()).Post("/", h.CreatePlatformProduct)
+		r.With(platformBodyLimit, middleware.ValidateBody[UpdatePlatformProductPayload]()).Patch("/{id}", h.UpdatePlatformProduct)
 		r.Delete("/{id}", h.RemovePlatformProduct)
+	})
+}
+
+func platformBodyLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -814,6 +826,20 @@ func (h *ProductHandler) FindAllPlatformProducts(w http.ResponseWriter, r *http.
 		pp.ProductVariant = &pv
 		pps = append(pps, pp)
 	}
+	if rows.Err() != nil {
+		response.Error(w, 503, "catalog unavailable")
+		return
+	}
+	rows.Close()
+	for i := range pps {
+		if pps[i].Platform == "portal" {
+			pps[i].Portal, err = catalog.ReadListing(r.Context(), h.dbPool, tenantID, pps[i].ID)
+			if err != nil {
+				catalogError(w, err)
+				return
+			}
+		}
+	}
 
 	response.JSON(w, http.StatusOK, response.NewPaginationResponse(pps, total, page, limit))
 }
@@ -847,6 +873,13 @@ func (h *ProductHandler) FindOnePlatformProduct(w http.ResponseWriter, r *http.R
 
 	pv.Product = &p
 	pp.ProductVariant = &pv
+	if pp.Platform == "portal" {
+		pp.Portal, err = catalog.ReadListing(r.Context(), h.dbPool, tenantID, pp.ID)
+		if err != nil {
+			catalogError(w, err)
+			return
+		}
+	}
 
 	response.JSON(w, http.StatusOK, pp)
 }
@@ -855,6 +888,25 @@ func (h *ProductHandler) CreatePlatformProduct(w http.ResponseWriter, r *http.Re
 	uCtx, _ := middleware.GetUserContext(r.Context())
 	tenantID := uCtx.TenantID
 	payload := middleware.GetBody[CreatePlatformProductPayload](r)
+	if strings.EqualFold(strings.TrimSpace(payload.Platform), "portal") {
+		if payload.Portal == nil || (payload.Variant != nil && *payload.Variant != "") {
+			response.Error(w, 422, "portal settings required; Shopee fields forbidden")
+			return
+		}
+		id, err := catalog.NewStore(h.dbPool).Save(r.Context(), tenantID, 0, payload.Name, payload.ProductVariantID, *payload.Portal)
+		if err != nil {
+			catalogError(w, err)
+			return
+		}
+		route := chi.RouteContext(r.Context())
+		route.URLParams.Add("id", strconv.FormatInt(id, 10))
+		h.FindOnePlatformProduct(createdWriter{w}, r)
+		return
+	}
+	if payload.Portal != nil {
+		response.Error(w, 422, "portal settings forbidden for other platforms")
+		return
+	}
 
 	// Validate product variant exists
 	var count int
@@ -949,6 +1001,33 @@ func (h *ProductHandler) UpdatePlatformProduct(w http.ResponseWriter, r *http.Re
 	`, tenantID), id).Scan(&currentName, &currentPlatform, &currentVariant, &currentPV)
 	if err != nil {
 		response.Error(w, http.StatusNotFound, fmt.Sprintf("platformProduct dengan id: %d tidak ditemukan", id), err)
+		return
+	}
+	if payload.Platform != nil && *payload.Platform != currentPlatform {
+		response.Error(w, 409, "platform is immutable")
+		return
+	}
+	if currentPlatform == "portal" {
+		if payload.Portal == nil || payload.Variant.Set {
+			response.Error(w, 422, "portal settings required; Shopee fields forbidden")
+			return
+		}
+		if payload.Name != nil {
+			currentName = *payload.Name
+		}
+		if payload.ProductVariantID != nil {
+			currentPV = *payload.ProductVariantID
+		}
+		_, err := catalog.NewStore(h.dbPool).Save(r.Context(), tenantID, id, currentName, currentPV, *payload.Portal)
+		if err != nil {
+			catalogError(w, err)
+			return
+		}
+		h.FindOnePlatformProduct(w, r)
+		return
+	}
+	if payload.Portal != nil {
+		response.Error(w, 422, "portal settings forbidden for other platforms")
 		return
 	}
 
@@ -1070,6 +1149,15 @@ func (h *ProductHandler) RemovePlatformProduct(w http.ResponseWriter, r *http.Re
 	uCtx, _ := middleware.GetUserContext(r.Context())
 	tenantID := uCtx.TenantID
 	id, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	var platform string
+	if err := h.dbPool.QueryRow(r.Context(), fmt.Sprintf(`SELECT platform FROM "%s".platform_product WHERE id=$1`, tenantID), id).Scan(&platform); err == nil && platform == "portal" {
+		if err := catalog.NewStore(h.dbPool).DeleteListing(r.Context(), tenantID, id); err != nil {
+			catalogError(w, err)
+			return
+		}
+		w.WriteHeader(204)
+		return
+	}
 
 	res, err := h.dbPool.Exec(r.Context(), fmt.Sprintf(`DELETE FROM "%s".platform_product WHERE id = $1`, tenantID), id)
 	if err != nil {
@@ -1084,6 +1172,24 @@ func (h *ProductHandler) RemovePlatformProduct(w http.ResponseWriter, r *http.Re
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func catalogError(w http.ResponseWriter, err error) {
+	var problem *catalog.Error
+	if errors.As(err, &problem) {
+		response.Error(w, problem.Status, problem.Code)
+		return
+	}
+	response.Error(w, 503, "catalog_unavailable")
+}
+
+type createdWriter struct{ http.ResponseWriter }
+
+func (w createdWriter) WriteHeader(status int) {
+	if status == http.StatusOK {
+		status = http.StatusCreated
+	}
+	w.ResponseWriter.WriteHeader(status)
 }
 
 func (h *ProductHandler) Resolve(w http.ResponseWriter, r *http.Request) {

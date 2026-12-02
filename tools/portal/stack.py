@@ -1,6 +1,7 @@
 """Run the required gate in an owned, tmpfs-backed disposable Compose project."""
 
 import os
+import argparse
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +13,9 @@ from notipay_fixture import server
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test-run", help="Focused Go test regex; omit for required full checkpoint gate")
+    args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     project = "atlas-portal-test-" + uuid.uuid4().hex[:12]
     compose = ["docker", "compose", "--env-file", "/dev/null", "-f",
@@ -49,7 +53,10 @@ def main():
                 try:
                     gate_env = dict(env, TEST_DATABASE_URL=db_url, TEST_REDIS_URL=redis_url,
                                     TEST_NOTIPAY_ORIGIN=f"http://127.0.0.1:{fixture.server_port}")
-                    return subprocess.run([sys.executable, str(Path(__file__).with_name("gate.py"))],
+                    command = [sys.executable, str(Path(__file__).with_name("gate.py"))]
+                    if args.test_run:
+                        command += ["--test-run", args.test_run]
+                    return subprocess.run(command,
                                           env=gate_env, cwd=root).returncode
                 finally:
                     fixture.shutdown()

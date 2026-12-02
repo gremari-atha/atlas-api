@@ -1,6 +1,7 @@
 """Required integration entry point; never reads an application .env file."""
 
 import os
+import argparse
 import sys
 import json
 from pathlib import Path
@@ -39,6 +40,9 @@ def validate_targets():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test-run", help="Focused Go test regex (not the full checkpoint gate)")
+    args = parser.parse_args()
     try:
         validate_targets()
     except ValueError as error:
@@ -74,6 +78,9 @@ def main():
         ["go", "vet", "./..."],
         ["go", "build", "./cmd/server", "./cmd/migrate"],
     ]
+    if args.test_run:
+        commands[0][-1:-1] = ["-run", args.test_run]
+        print("FOCUSED SLICE ONLY; required full checkpoint gate still needs an unfiltered run", flush=True)
     for command in commands:
         result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
         print(result.stdout, end="")

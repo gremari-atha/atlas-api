@@ -22,6 +22,7 @@ import (
 
 	"atlas-api/internal/database"
 	"atlas-api/internal/middleware"
+	"atlas-api/internal/modules/catalog"
 	"atlas-api/internal/response"
 
 	"github.com/go-chi/chi/v5"
@@ -72,6 +73,7 @@ func NewHandler(db *pgxpool.Pool, options Options) (*Handler, error) {
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router, auth *middleware.AuthMiddleware) {
+	catalog.NewStore(h.db).RegisterRoutes(r, auth)
 	r.Route("/portal", func(r chi.Router) {
 		r.Use(auth.TenantAuth)
 		r.Use(noStore)
@@ -88,6 +90,9 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth *middleware.AuthMiddleware) 
 			r.Use(h.portalScope)
 			r.Get("/config", h.publicConfig)
 			r.Post("/bootstrap", h.bootstrap)
+			r.Get("/catalog", h.publicCatalog)
+			r.Get("/listings/{id}", h.publicListing)
+			r.With(h.Browser).Post("/quote", h.quote)
 		})
 	})
 }

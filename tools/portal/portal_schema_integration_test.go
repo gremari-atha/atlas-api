@@ -104,8 +104,8 @@ func TestPortalSchemaUpgradePreservesShopee(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DELETE FROM portal_upgrade.platform_product_portal;DELETE FROM portal_upgrade.platform_product WHERE platform='portal'`); err != nil {
 		t.Fatal(err)
 	}
-	for _, direction := range []string{"down", "up"} {
-		data, err := os.ReadFile(filepath.Join(root, "migrations", "tenant", "000016_portal."+direction+".sql"))
+	for _, migration := range []string{"000017_media_ready_references.down", "000016_portal.down", "000016_portal.up", "000017_media_ready_references.up"} {
+		data, err := os.ReadFile(filepath.Join(root, "migrations", "tenant", migration+".sql"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -148,6 +148,15 @@ func TestPortalSchemaUpgradePreservesShopee(t *testing.T) {
 		}
 		if _, err = tx.Exec(ctx, string(data)); err != nil {
 			t.Fatalf("master migration %s failed: %v", direction, err)
+		}
+	}
+	for _, direction := range []string{"up", "down", "up"} {
+		data, err := os.ReadFile(filepath.Join(root, "migrations", "master", "000010_media_locator."+direction+".sql"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, string(data)); err != nil {
+			t.Fatalf("media master %s failed: %v", direction, err)
 		}
 	}
 }

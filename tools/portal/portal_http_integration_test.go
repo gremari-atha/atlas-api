@@ -48,7 +48,12 @@ func newPortalFixture(t *testing.T) *portalFixture {
 		t.Fatal("test database unavailable")
 	}
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM master.tenant WHERE id='portal_http'; DROP SCHEMA IF EXISTS portal_http CASCADE`)
+		if _, err := pool.Exec(context.Background(), `DELETE FROM master.tenant WHERE id='portal_http'`); err != nil {
+			t.Errorf("synthetic tenant cleanup: %v", err)
+		}
+		if _, err := pool.Exec(context.Background(), `DROP SCHEMA IF EXISTS portal_http CASCADE`); err != nil {
+			t.Errorf("synthetic schema cleanup: %v", err)
+		}
 		pool.Close()
 	})
 	if _, err := pool.Exec(context.Background(), `INSERT INTO master.tenant(id,secret) VALUES('portal_http','synthetic-tenant-only'); CREATE SCHEMA portal_http`); err != nil {

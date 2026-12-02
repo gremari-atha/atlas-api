@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"time"
 
 	"atlas-api/internal/websocket"
 
@@ -15,9 +16,12 @@ import (
 
 // WorkerServer processes background tasks
 type WorkerServer struct {
-	dbPool      *pgxpool.Pool
-	wsHub       *websocket.Hub
-	asynqServer *asynq.Server
+	dbPool        *pgxpool.Pool
+	wsHub         *websocket.Hub
+	asynqServer   *asynq.Server
+	redisOpt      asynq.RedisConnOpt
+	mediaRecovery func(context.Context) error
+	periodic      *asynq.Scheduler
 }
 
 // NewWorkerServer creates a new WorkerServer instance
@@ -39,7 +43,16 @@ func NewWorkerServer(redisURL string, dbPool *pgxpool.Pool, wsHub *websocket.Hub
 		dbPool:      dbPool,
 		wsHub:       wsHub,
 		asynqServer: srv,
+		redisOpt:    opt,
 	}, nil
+}
+
+const TypeMediaRecovery = "portal:media-recovery"
+
+// SetMediaRecovery injects the Media lifecycle before Start. Keeping it optional
+// leaves existing workers unchanged when portal features are off.
+func (w *WorkerServer) SetMediaRecovery(recover func(context.Context) error) {
+	w.mediaRecovery = recover
 }
 
 // Start registers task handlers and runs the Asynq server
@@ -49,14 +62,39 @@ func (w *WorkerServer) Start() error {
 	mux.HandleFunc(TypeAccountSubsEndNotify, w.HandleAccountSubsEndNotify)
 	mux.HandleFunc(TypeSubsEndDisable, w.HandleSubsEndDisable)
 	mux.HandleFunc(TypeNetflixResetPassword, w.HandleNetflixResetPassword)
+	if w.mediaRecovery != nil {
+		mux.HandleFunc(TypeMediaRecovery, func(ctx context.Context, t *asynq.Task) error {
+			if err := w.mediaRecovery(ctx); err != nil {
+				return fmt.Errorf("Media recovery unavailable")
+			}
+			return nil
+		})
+	}
 
 	slog.Info("starting asynq background worker server...")
-	return w.asynqServer.Start(mux)
+	if err := w.asynqServer.Start(mux); err != nil {
+		return err
+	}
+	if w.mediaRecovery != nil {
+		w.periodic = asynq.NewScheduler(w.redisOpt, nil)
+		if _, err := w.periodic.Register("@every 1m", asynq.NewTask(TypeMediaRecovery, nil), asynq.Timeout(45*time.Second), asynq.Unique(50*time.Second)); err != nil {
+			w.asynqServer.Shutdown()
+			return err
+		}
+		if err := w.periodic.Start(); err != nil {
+			w.asynqServer.Shutdown()
+			return err
+		}
+	}
+	return nil
 }
 
 // Shutdown terminates the worker server gracefully
 func (w *WorkerServer) Shutdown() {
 	slog.Info("stopping asynq background worker server...")
+	if w.periodic != nil {
+		w.periodic.Shutdown()
+	}
 	w.asynqServer.Shutdown()
 }
 

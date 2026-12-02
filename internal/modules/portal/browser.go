@@ -51,13 +51,21 @@ func (h *Handler) publicConfig(w http.ResponseWriter, r *http.Request) {
 	var brand, whatsapp, theme string
 	var enabled bool
 	var logo *uuid.UUID
-	err := h.db.QueryRow(r.Context(), `SELECT brand_name,whatsapp,theme,sales_enabled,logo_media_id FROM `+database.TenantTable(identity(r).Tenant, "portal_config")+` WHERE singleton`).Scan(&brand, &whatsapp, &theme, &enabled, &logo)
+	var logoKey *string
+	tenant := identity(r).Tenant
+	err := h.db.QueryRow(r.Context(), `SELECT c.brand_name,c.whatsapp,c.theme,c.sales_enabled,c.logo_media_id,m.storage_key FROM `+database.TenantTable(tenant, "portal_config")+` c LEFT JOIN `+database.TenantTable(tenant, "media_asset")+` m ON m.id=c.logo_media_id AND m.state='ready' WHERE c.singleton`).Scan(&brand, &whatsapp, &theme, &enabled, &logo, &logoKey)
 	if err != nil {
 		fail(w, r, 503, "portal_unavailable")
 		return
 	}
+	var logoURL *string
+	if logoKey != nil {
+		value := h.origin + "/_portal-media/" + *logoKey
+		logoURL = &value
+	}
 	response.JSON(w, 200, map[string]any{"data": map[string]any{
 		"brand_name": brand, "whatsapp": whatsapp, "theme": theme, "sales_enabled": enabled, "logo_media_id": logo, "configured": true,
+		"logo_url": logoURL,
 	}})
 }
 

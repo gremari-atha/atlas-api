@@ -24,6 +24,7 @@ import (
 	"atlas-api/internal/modules/bot"
 	"atlas-api/internal/modules/email"
 	"atlas-api/internal/modules/emailforward"
+	"atlas-api/internal/modules/media"
 	"atlas-api/internal/modules/otp"
 	"atlas-api/internal/modules/portal"
 	"atlas-api/internal/modules/product"
@@ -88,6 +89,22 @@ func main() {
 		os.Exit(1)
 	}
 	defer dbPool.Close()
+	var mediaHandler *media.Handler
+	if portalOptions != nil {
+		mediaDirectory := os.Getenv("PORTAL_MEDIA_DIR")
+		if mediaDirectory == "" {
+			mediaDirectory = "data/portal-media"
+		}
+		mediaHandler, err = media.NewHandler(dbPool, mediaDirectory)
+		if err != nil {
+			slog.Error("failed to initialize Media storage")
+			os.Exit(1)
+		}
+		if err := mediaHandler.Recover(ctx); err != nil {
+			slog.Error("failed to recover Media storage")
+			os.Exit(1)
+		}
+	}
 
 	// 4. Initialize Redis Client connection
 	redisClient, err := database.InitRedis(ctx)
@@ -118,6 +135,9 @@ func main() {
 	if err != nil {
 		slog.Error("failed to initialize asynq worker server", "err", err)
 		os.Exit(1)
+	}
+	if mediaHandler != nil {
+		workerServer.SetMediaRecovery(mediaHandler.Recover)
 	}
 	if err := workerServer.Start(); err != nil {
 		slog.Error("failed to start asynq worker server", "err", err)
@@ -178,6 +198,7 @@ func main() {
 			os.Exit(1)
 		}
 		portalHandler.RegisterRoutes(r, auth)
+		mediaHandler.RegisterRoutes(r, auth)
 	}
 
 	// WebSocket Endpoint

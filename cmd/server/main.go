@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"atlas-api/internal/modules/email"
 	"atlas-api/internal/modules/emailforward"
 	"atlas-api/internal/modules/otp"
+	"atlas-api/internal/modules/portal"
 	"atlas-api/internal/modules/product"
 	"atlas-api/internal/modules/statistic"
 	"atlas-api/internal/modules/tenant"
@@ -65,6 +67,18 @@ func main() {
 	if err != nil {
 		slog.Error("failed to initialize OTP encryption", "err", err)
 		os.Exit(1)
+	}
+	var portalOptions *portal.Options
+	if os.Getenv("PORTAL_ROUTES_ENABLED") == "true" {
+		options, err := portal.OptionsFromEnv()
+		if err == nil {
+			_, err = portal.NewHandler(nil, options) // Validate before any worker/service starts.
+		}
+		if err != nil {
+			slog.Error("invalid portal configuration", "err", err)
+			os.Exit(1)
+		}
+		portalOptions = &options
 	}
 
 	// 3. Initialize TimescaleDB pool connection
@@ -135,8 +149,8 @@ func main() {
 
 	// 5. Setup HTTP Router & Middleware Router
 	r := chi.NewRouter()
-	r.Use(chimiddleware.RequestID)
-	r.Use(chimiddleware.RealIP)
+	r.Use(requestIDMiddleware)
+	r.Use(realIPMiddleware)
 	r.Use(middleware.StructuredLogger)
 	r.Use(middleware.StructuredRecoverer)
 	r.Use(corsMiddleware)
@@ -154,6 +168,17 @@ func main() {
 		superadminSecret = "superadminsecret" // fallback default
 	}
 	auth := middleware.NewAuthMiddleware(dbPool, superadminSecret)
+
+	// Portal is opt-in while its remaining checkpoints are implemented. Missing
+	// operator origin/key is a startup error, never plaintext/tenant-auth fallback.
+	if portalOptions != nil {
+		portalHandler, err := portal.NewHandler(dbPool, *portalOptions)
+		if err != nil {
+			slog.Error("failed to initialize portal", "err", err)
+			os.Exit(1)
+		}
+		portalHandler.RegisterRoutes(r, auth)
+	}
 
 	// WebSocket Endpoint
 	r.Get("/ws", wsHub.AuthenticateAndUpgrade)
@@ -273,6 +298,12 @@ func main() {
 
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Public portal cookies never inherit legacy reflected credentialed CORS,
+		// including OPTIONS: route-specific Origin/CSRF remains authoritative.
+		if isPortalPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -287,5 +318,32 @@ func corsMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+func isPortalPath(path string) bool {
+	return path == "/_portal-api" || path == "/_portal-media" || strings.HasPrefix(path, "/_portal-api/") || strings.HasPrefix(path, "/_portal-media/")
+}
+
+func requestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isPortalPath(r.URL.Path) {
+			// Never put a public caller's secret-valued request ID into logs.
+			r = r.Clone(r.Context())
+			r.Header.Del("X-Request-ID")
+		}
+		chimiddleware.RequestID(next).ServeHTTP(w, r)
+	})
+}
+
+func realIPMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isPortalPath(r.URL.Path) {
+			// Portal limiter resolves forwarded addresses only from explicitly
+			// trusted proxies; keep the actual socket peer available for it.
+			next.ServeHTTP(w, r)
+			return
+		}
+		chimiddleware.RealIP(next).ServeHTTP(w, r)
 	})
 }

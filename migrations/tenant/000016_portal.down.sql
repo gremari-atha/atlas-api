@@ -1,0 +1,18 @@
+DROP TABLE portal_hotp_operation;
+DROP TABLE portal_webhook_event;
+DROP TABLE portal_browser_link;
+DROP TABLE portal_access;
+DROP FUNCTION portal_access_keep_owner();
+DROP TABLE portal_reservation;
+DROP TABLE portal_checkout;
+DROP TABLE portal_promo;
+DROP TABLE portal_login_step;
+DROP TABLE portal_listing_subject;
+DROP TABLE platform_product_portal;
+DROP TRIGGER platform_product_immutable ON platform_product;
+DROP FUNCTION platform_product_keep_platform();
+DROP FUNCTION portal_listing_parent();
+DROP INDEX platform_product_portal_variant;
+DROP TABLE portal_config;
+DROP TABLE portal_payment_config;
+DROP TABLE media_asset;

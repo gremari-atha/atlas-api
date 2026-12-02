@@ -71,6 +71,13 @@ func StructuredLogger(next http.Handler) http.Handler {
 
 			// Extract tenant and role from headers/token unverified to log it with context
 			tenantID, role := extractTenantAndRole(r)
+			path := r.URL.Path
+			if strings.HasPrefix(path, "/_portal-api/") || strings.HasPrefix(path, "/_portal-media/") {
+				// Public callers may put claim codes, secrets or forged tenant IDs
+				// in arbitrary paths/headers. Log only a constant surface label.
+				path = "/_portal-public/[redacted]"
+				tenantID, role = "", ""
+			}
 
 			level := slog.LevelWarn
 			if ww.status >= 500 {
@@ -83,7 +90,7 @@ func StructuredLogger(next http.Handler) http.Handler {
 				"HTTP request completed",
 				"request_id", reqID,
 				"method", r.Method,
-				"path", r.URL.Path,
+				"path", path,
 				"status", ww.status,
 				"bytes", ww.bytesWritten,
 				"latency_ms", float64(latency.Nanoseconds())/1e6,

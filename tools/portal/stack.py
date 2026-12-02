@@ -18,6 +18,7 @@ def main():
                str(Path(__file__).with_name("compose.yaml")), "-p", project]
     # Do not let inherited Compose variables select services/files elsewhere.
     env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+    env["TMPDIR"] = "/tmp/opencode"
     try:
         subprocess.run(compose + ["up", "-d", "--wait", "--wait-timeout", "90"], env=env, check=True)
 

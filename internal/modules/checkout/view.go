@@ -10,6 +10,7 @@ import (
 )
 
 type View struct {
+	Access           *AccessView          `json:"access,omitempty"`
 	Snapshot         catalog.SaleSnapshot `json:"snapshot"`
 	CustomerName     string               `json:"customer_name"`
 	ID               uuid.UUID            `json:"id"`
@@ -27,6 +28,11 @@ type View struct {
 	ServerTime       time.Time            `json:"server_time"`
 	APID             *string              `json:"ap_id,omitempty"`
 	Whatsapp         string               `json:"whatsapp"`
+}
+
+type AccessView struct {
+	State           string     `json:"state"`
+	AccessExpiresAt *time.Time `json:"access_expires_at,omitempty"`
 }
 
 func (s *Store) Read(ctx context.Context, scope Scope, id uuid.UUID) (View, error) {

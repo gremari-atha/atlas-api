@@ -1,0 +1,425 @@
+package portal_test
+
+import (
+	"atlas-api/internal/modules/tenant"
+	"atlas-api/internal/testenv"
+	"context"
+	"encoding/json"
+	"github.com/google/uuid"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"atlas-api/internal/modules/checkout"
+)
+
+type portalBrowser struct {
+	t      *testing.T
+	router http.Handler
+	cookie *http.Cookie
+	csrf   string
+}
+
+func newPortalBrowser(t *testing.T, router http.Handler) *portalBrowser {
+	t.Helper()
+	b := &portalBrowser{t: t, router: router}
+	b.csrf = b.call("POST", "/bootstrap", `{}`, 200)["data"].(map[string]any)["csrf_token"].(string)
+	return b
+}
+
+func (b *portalBrowser) call(method, path, body string, want int) map[string]any {
+	b.t.Helper()
+	r := httptest.NewRequest(method, "/_portal-api/v1/portals/capacity-shop"+path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Origin", "https://portal.example.test")
+	r.Header.Set("X-CSRF-Token", b.csrf)
+	if b.cookie != nil {
+		r.AddCookie(b.cookie)
+	}
+	w := httptest.NewRecorder()
+	b.router.ServeHTTP(w, r)
+	if w.Code != want {
+		b.t.Fatalf("%s %s got%d want%d: %s", method, path, w.Code, want, w.Body.String())
+	}
+	if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Referrer-Policy") != "no-referrer" {
+		b.t.Fatal("sensitive public response missing cache/referrer policy")
+	}
+	for _, cookie := range w.Result().Cookies() {
+		b.cookie = cookie
+	}
+	var result map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		b.t.Fatal("invalid portal JSON")
+	}
+	return result
+}
+
+func (b *portalBrowser) status(method, path, body string) int {
+	r := httptest.NewRequest(method, "/_portal-api/v1/portals/capacity-shop"+path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Origin", "https://portal.example.test")
+	r.Header.Set("X-CSRF-Token", b.csrf)
+	r.AddCookie(b.cookie)
+	w := httptest.NewRecorder()
+	b.router.ServeHTTP(w, r)
+	return w.Code
+}
+
+func readyAccessCheckout(t *testing.T, f *catalogFixture) (string, string) {
+	t.Helper()
+	store, scope, intent := paidCheckout(t, f)
+	if err := checkout.NewFulfiller(f.pool, nil).Process(context.Background(), "portal_http", intent.ID); err != nil {
+		t.Fatal(err)
+	}
+	view, err := store.Read(context.Background(), scope, intent.ID)
+	if err != nil || view.APID == nil {
+		t.Fatal("synthetic ready fixture failed")
+	}
+	return intent.ID.String(), *view.APID
+}
+
+func TestPortalClaimAndExplicitOpenBindOneBrowserAndKeepOriginalDeadline(t *testing.T) {
+	f := newCapacityFixture(t)
+	id, ap := readyAccessCheckout(t, f)
+	a := newPortalBrowser(t, f.routes)
+	b := newPortalBrowser(t, f.routes)
+	claim := `{"transaction_id":"` + strings.ToLower(ap) + `"}`
+	for _, browser := range []*portalBrowser{a, b} {
+		linked := browser.call("POST", "/claims", claim, 200)["data"].(map[string]any)
+		if linked["id"] != id {
+			t.Fatal("claim didn't resolve original ready checkout")
+		}
+		preview := browser.call("GET", "/checkouts/"+id, "", 200)["data"].(map[string]any)
+		if preview["ap_id"] != ap {
+			t.Fatal("authorized preview missing transaction code")
+		}
+		browser.call("GET", "/checkouts/"+id+"/account", "", 403)
+	}
+	a.call("POST", "/checkouts/"+id+"/open", `{"accepted":false}`, 422)
+	first := a.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)["data"].(map[string]any)
+	deadline, err := time.Parse(time.RFC3339Nano, first["access_expires_at"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := time.Parse(time.RFC3339Nano, first["server_time"].(string))
+	if err != nil || deadline.Sub(server) > 10*time.Minute || !deadline.After(server) {
+		t.Fatal("access window not bounded at server")
+	}
+	account := a.call("GET", "/checkouts/"+id+"/account", "", 200)["data"].(map[string]any)
+	if account["login"] != "transaction@example.test" || account["password"] != "synthetic-only" || account["access_expires_at"] != first["access_expires_at"] {
+		t.Fatal("wrong or unstable account projection")
+	}
+	for i := 0; i < 3; i++ {
+		again := a.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)["data"].(map[string]any)
+		if again["access_expires_at"] != first["access_expires_at"] {
+			t.Fatal("refresh/reopen extended original deadline")
+		}
+	}
+	b.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 409)
+	b.call("GET", "/checkouts/"+id+"/account", "", 409)
+	b.call("POST", "/claims", claim, 409)
+	lost := newPortalBrowser(t, f.routes)
+	lost.call("POST", "/claims", claim, 409)
+	lost.call("GET", "/checkouts/"+id+"/account", "", 404)
+	var users int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM portal_http.account_user`).Scan(&users); err != nil || users != 1 {
+		t.Fatal("claim/open created another user")
+	}
+}
+
+func TestPortalTwoBrowsersConcurrentFirstOpenHasOneOwner(t *testing.T) {
+	f := newCapacityFixture(t)
+	id, ap := readyAccessCheckout(t, f)
+	a, b := newPortalBrowser(t, f.routes), newPortalBrowser(t, f.routes)
+	for _, browser := range []*portalBrowser{a, b} {
+		browser.call("POST", "/claims", `{"transaction_id":"`+ap+`"}`, 200)
+	}
+	start := make(chan struct{})
+	results := make(chan int, 2)
+	var group sync.WaitGroup
+	for _, browser := range []*portalBrowser{a, b} {
+		group.Add(1)
+		go func(browser *portalBrowser) {
+			defer group.Done()
+			<-start
+			results <- browser.status("POST", "/checkouts/"+id+"/open", `{"accepted":true}`)
+		}(browser)
+	}
+	close(start)
+	group.Wait()
+	close(results)
+	success, used := 0, 0
+	for status := range results {
+		switch status {
+		case 200:
+			success++
+		case 409:
+			used++
+		default:
+			t.Fatalf("unexpected first-open race status%d", status)
+		}
+	}
+	if success != 1 || used != 1 {
+		t.Fatal("two browsers opened the same grant")
+	}
+	var opened time.Time
+	if err := f.pool.QueryRow(context.Background(), `SELECT opened_at FROM portal_http.portal_access WHERE checkout_id=$1`, id).Scan(&opened); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPortalAccessRevalidatesCurrentUserMappingAndAllDeadlines(t *testing.T) {
+	for _, change := range []string{"deleted", "inactive", "expired", "moved", "profile_reassigned", "window_elapsed", "retention_elapsed", "short_user"} {
+		t.Run(change, func(t *testing.T) {
+			f := newCapacityFixture(t)
+			id, ap := readyAccessCheckout(t, f)
+			ctx := context.Background()
+			browser := newPortalBrowser(t, f.routes)
+			if change == "short_user" {
+				if _, err := f.pool.Exec(ctx, `UPDATE portal_http.account_user SET expired_at=clock_timestamp()+INTERVAL '1 minute'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			browser.call("POST", "/claims", `{"transaction_id":"`+ap+`"}`, 200)
+			opened := browser.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)["data"].(map[string]any)
+			if change == "short_user" {
+				end, _ := time.Parse(time.RFC3339Nano, opened["access_expires_at"].(string))
+				now, _ := time.Parse(time.RFC3339Nano, opened["server_time"].(string))
+				if end.Sub(now) > time.Minute {
+					t.Fatal("open ignored earlier user expiry")
+				}
+				return
+			}
+			statements := map[string]string{
+				"deleted": `DELETE FROM portal_http.account_user`, "inactive": `UPDATE portal_http.account_user SET status='inactive'`, "expired": `UPDATE portal_http.account_user SET expired_at=clock_timestamp()`,
+				"moved":              `INSERT INTO portal_http.account_profile(name,max_user,allow_generate,account_id) VALUES('Synthetic other profile',5,true,1);UPDATE portal_http.account_user SET account_profile_id=2`,
+				"profile_reassigned": `INSERT INTO portal_http.account(account_password,subscription_expiry,status,billing,email_id,product_variant_id) VALUES('other-secret',NOW()+INTERVAL '1 year','ready','manual',1,1);UPDATE portal_http.account_profile SET account_id=2 WHERE id=1`,
+				"window_elapsed":     `UPDATE portal_http.portal_access SET access_expires_at=clock_timestamp()-INTERVAL '1 second'`,
+				"retention_elapsed":  `UPDATE portal_http.portal_checkout SET purge_after=clock_timestamp()`,
+			}
+			if _, err := f.pool.Exec(ctx, statements[change]); err != nil {
+				t.Fatal(err)
+			}
+			for _, route := range []struct{ method, path, body string }{{"GET", "/account", ""}, {"POST", "/open", `{"accepted":true}`}} {
+				result := browser.call(route.method, "/checkouts/"+id+route.path, route.body, 410)
+				encoded, _ := json.Marshal(result)
+				if strings.Contains(string(encoded), "synthetic-only") || result["error"].(map[string]any)["support_reference"] == nil {
+					t.Fatal("expired request leaked credentials or lost support reference")
+				}
+			}
+		})
+	}
+}
+
+func TestPortalInboxListAndRawDetailShareMailboxSubjectAndWindowAuthorization(t *testing.T) {
+	f := newCapacityFixture(t)
+	id, ap := readyAccessCheckout(t, f)
+	ctx := context.Background()
+	browser := newPortalBrowser(t, f.routes)
+	if _, err := f.pool.Exec(ctx, `UPDATE portal_http.platform_product_portal SET enable_inbox=true WHERE platform_product_id=1;INSERT INTO portal_http.portal_listing_subject(platform_product_id,email_subject_id) VALUES(1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	browser.call("POST", "/claims", `{"transaction_id":"`+ap+`"}`, 200)
+	browser.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)
+	var rawID, otherID, oldID, subjectID string
+	for _, row := range []struct {
+		mailbox, subject, body, method, date string
+		target                               *string
+	}{
+		{" TRANSACTION@EXAMPLE.TEST ", " synthetic LOGIN ", "123456", "REGEX", "clock_timestamp()", nil},
+		{"transaction@example.test", "Synthetic login", `<script>parent.SYNTHETIC_PRIVATE_MAILBOX='stolen'</script><img src="https://hostile.example.test/x"><b>synthetic RAW</b>`, "RAW", "clock_timestamp()", &rawID},
+		{"other@example.test", "Synthetic login", "SYNTHETIC_OTHER_MAILBOX", "RAW", "clock_timestamp()", &otherID},
+		{"transaction@example.test", "Synthetic login", "SYNTHETIC_OLD_BACKFILL", "RAW", "clock_timestamp()-INTERVAL '1 day'", &oldID},
+		{"transaction@example.test", "Unselected subject", "SYNTHETIC_UNSELECTED_SUBJECT", "RAW", "clock_timestamp()", &subjectID},
+	} {
+		var messageID string
+		if err := f.pool.QueryRow(ctx, `INSERT INTO portal_http.email_message_ts(tenant_id,from_email,subject,email_date,parsed_data,extract_method) VALUES('portal_http',$1,$2,`+row.date+`,$3,$4) RETURNING id::text`, row.mailbox, row.subject, row.body, row.method).Scan(&messageID); err != nil {
+			t.Fatal(err)
+		}
+		if row.target != nil {
+			*row.target = messageID
+		}
+	}
+	listed := browser.call("GET", "/checkouts/"+id+"/inbox", "", 200)["data"].(map[string]any)["messages"].([]any)
+	if len(listed) != 2 {
+		t.Fatalf("mailbox/subject/window list matched%d want2", len(listed))
+	}
+	encoded, _ := json.Marshal(listed)
+	if strings.Contains(string(encoded), "<script>") || !strings.Contains(string(encoded), "123456") {
+		t.Fatal("list leaked raw HTML or omitted extracted value")
+	}
+	for _, forbidden := range []string{otherID, oldID, subjectID} {
+		browser.call("GET", "/checkouts/"+id+"/inbox/"+forbidden, "", 404)
+	}
+	r := httptest.NewRequest("GET", "/_portal-api/v1/portals/capacity-shop/checkouts/"+id+"/inbox/"+rawID, nil)
+	r.AddCookie(browser.cookie)
+	w := httptest.NewRecorder()
+	f.routes.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox") || !strings.Contains(w.Header().Get("Content-Security-Policy"), "default-src 'none'") || w.Header().Get("Referrer-Policy") != "no-referrer" || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		t.Fatal("RAW response lacks isolated origin/resource policy")
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE portal_http.platform_product_portal SET enable_inbox=false WHERE platform_product_id=1`); err != nil {
+		t.Fatal(err)
+	}
+	browser.call("GET", "/checkouts/"+id+"/inbox", "", 403)
+	browser.call("GET", "/checkouts/"+id+"/inbox/"+rawID, "", 403)
+}
+
+func TestPortalClaimCannotCrossTenantAndDisabledSalesDoesNotRevokeAccess(t *testing.T) {
+	f := newCapacityFixture(t)
+	id, ap := readyAccessCheckout(t, f)
+	ctx := context.Background()
+	browser := newPortalBrowser(t, f.routes)
+	if _, err := f.pool.Exec(ctx, `INSERT INTO master.tenant(id,secret) VALUES('portal_access_other','synthetic-only');CREATE SCHEMA portal_access_other`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM master.tenant WHERE id='portal_access_other';DROP SCHEMA IF EXISTS portal_access_other CASCADE`)
+	})
+	if err := tenant.RunTenantMigrations(testenv.DatabaseURL(t), "portal_access_other"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO master.portal_registry(id,tenant_id,slug) VALUES($1,'portal_access_other','other-access-shop')`, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []struct{ method, suffix, body string }{{"POST", "/claims", `{"transaction_id":"` + ap + `"}`}, {"GET", "/checkouts/" + id + "/account", ""}, {"GET", "/checkouts/" + id + "/inbox", ""}, {"GET", "/checkouts/" + id + "/otp", ""}} {
+		r := httptest.NewRequest(route.method, "/_portal-api/v1/portals/other-access-shop"+route.suffix, strings.NewReader(route.body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", "https://portal.example.test")
+		r.Header.Set("X-CSRF-Token", browser.csrf)
+		r.AddCookie(browser.cookie)
+		w := httptest.NewRecorder()
+		f.routes.ServeHTTP(w, r)
+		if w.Code != 404 || strings.Contains(w.Body.String(), "synthetic-only") {
+			t.Fatal("cross-tenant AP/checkout accepted")
+		}
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE portal_http.portal_config SET sales_enabled=false;UPDATE portal_http.platform_product_portal SET active=false WHERE platform_product_id=1;UPDATE portal_http.email SET password='SYNTHETIC_MAILBOX_PASSWORD_CANARY' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	browser.call("POST", "/claims", `{"transaction_id":"`+ap+`"}`, 200)
+	browser.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)
+	value := browser.call("GET", "/checkouts/"+id+"/account", "", 200)
+	encoded, _ := json.Marshal(value)
+	if strings.Contains(string(encoded), "SYNTHETIC_MAILBOX_PASSWORD_CANARY") {
+		t.Fatal("mailbox password leaked in login projection")
+	}
+	browser.call("POST", "/claims", `{"transaction_id":"legacy-fixed-id"}`, 404)
+	browser.call("POST", "/claims", `{"transaction_id":"`+ap+`","account_id":"999"}`, 400)
+}
+
+func TestPortalInboxProviderDateBackfillCannotEnterWindow(t *testing.T) {
+	f := newCapacityFixture(t)
+	id, ap := readyAccessCheckout(t, f)
+	ctx := context.Background()
+	browser := newPortalBrowser(t, f.routes)
+	if _, err := f.pool.Exec(ctx, `UPDATE portal_http.platform_product_portal SET enable_inbox=true WHERE platform_product_id=1;INSERT INTO portal_http.portal_listing_subject(platform_product_id,email_subject_id) VALUES(1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	browser.call("POST", "/claims", `{"transaction_id":"`+ap+`"}`, 200)
+	opened := browser.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)["data"].(map[string]any)
+	now, err := time.Parse(time.RFC3339Nano, opened["server_time"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, provider := range []string{"outlook_receivedDateTime", "gmail_internalDate", "resend_created_at", "imap_envelope_date", "cloudflare_date_header"} {
+		t.Run(provider, func(t *testing.T) {
+			// These are the actual provider date fields copied by emailagg into
+			// email_date; created_at is deliberately new to model a backfill.
+			var messageID string
+			if err := f.pool.QueryRow(ctx, `INSERT INTO portal_http.email_message_ts(tenant_id,from_email,subject,email_date,parsed_data,extract_method) VALUES('portal_http','transaction@example.test','Synthetic login',$1,$2,'RAW') RETURNING id::text`, now.Add(-time.Hour), "SYNTHETIC_OLD_"+provider).Scan(&messageID); err != nil {
+				t.Fatal(err)
+			}
+			messages := browser.call("GET", "/checkouts/"+id+"/inbox", "", 200)["data"].(map[string]any)["messages"].([]any)
+			if len(messages) != 0 {
+				t.Fatal("provider-time old message admitted by new ingest timestamp")
+			}
+			browser.call("GET", "/checkouts/"+id+"/inbox/"+messageID, "", 404)
+		})
+	}
+}
+
+func TestPortalObservedShorterUserDeadlineCannotBeExtendedByRenewal(t *testing.T) {
+	f := newCapacityFixture(t)
+	id, ap := readyAccessCheckout(t, f)
+	ctx := context.Background()
+	browser := newPortalBrowser(t, f.routes)
+	browser.call("POST", "/claims", `{"transaction_id":"`+ap+`"}`, 200)
+	browser.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)
+	if _, err := f.pool.Exec(ctx, `UPDATE portal_http.account_user SET expired_at=clock_timestamp()+INTERVAL '1 minute'`); err != nil {
+		t.Fatal(err)
+	}
+	short := browser.call("GET", "/checkouts/"+id+"/account", "", 200)["data"].(map[string]any)["access_expires_at"]
+	if _, err := f.pool.Exec(ctx, `UPDATE portal_http.account_user SET expired_at=clock_timestamp()+INTERVAL '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	long := browser.call("GET", "/checkouts/"+id+"/account", "", 200)["data"].(map[string]any)["access_expires_at"]
+	if short != long {
+		t.Fatal("current account renewal extended a previously shortened access deadline")
+	}
+}
+
+func TestPortalAccessMutationsRequireExactOriginCookieAndCSRF(t *testing.T) {
+	f := newCapacityFixture(t)
+	id, ap := readyAccessCheckout(t, f)
+	browser := newPortalBrowser(t, f.routes)
+	for _, route := range []struct{ path, body string }{{"/claims", `{"transaction_id":"` + ap + `"}`}, {"/checkouts/" + id + "/open", `{"accepted":true}`}, {"/checkouts/" + id + "/otp/copy", `{"operation_id":"` + uuid.New().String() + `"}`}} {
+		for _, missing := range []string{"origin", "cookie", "csrf"} {
+			r := httptest.NewRequest("POST", "/_portal-api/v1/portals/capacity-shop"+route.path, strings.NewReader(route.body))
+			r.Header.Set("Content-Type", "application/json")
+			if missing != "origin" {
+				r.Header.Set("Origin", "https://portal.example.test")
+			}
+			if missing != "cookie" {
+				r.AddCookie(browser.cookie)
+			}
+			if missing != "csrf" {
+				r.Header.Set("X-CSRF-Token", browser.csrf)
+			}
+			w := httptest.NewRecorder()
+			f.routes.ServeHTTP(w, r)
+			want := 403
+			if missing == "cookie" {
+				want = 401
+			}
+			if w.Code != want {
+				t.Fatalf("%s missing%s got%d want%d", route.path, missing, w.Code, want)
+			}
+		}
+	}
+	var unopened bool
+	if err := f.pool.QueryRow(context.Background(), `SELECT opened_at IS NULL FROM portal_http.portal_access WHERE checkout_id=$1`, id).Scan(&unopened); err != nil || !unopened {
+		t.Fatal("rejected browser mutation opened access")
+	}
+}
+
+func TestPortalCheckoutStatusReportsAccessWithoutOpeningOrDisclosingCredentials(t *testing.T) {
+	f := newCapacityFixture(t)
+	id, ap := readyAccessCheckout(t, f)
+	a, b := newPortalBrowser(t, f.routes), newPortalBrowser(t, f.routes)
+	for _, browser := range []*portalBrowser{a, b} {
+		browser.call("POST", "/claims", `{"transaction_id":"`+ap+`"}`, 200)
+	}
+	preview := a.call("GET", "/checkouts/"+id, "", 200)["data"].(map[string]any)
+	access, ok := preview["access"].(map[string]any)
+	if !ok || access["state"] != "unopened" || access["access_expires_at"] != nil {
+		t.Fatal("checkout status doesn't expose safe unopened access state")
+	}
+	opened := a.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)["data"].(map[string]any)
+	status := a.call("GET", "/checkouts/"+id, "", 200)["data"].(map[string]any)
+	access = status["access"].(map[string]any)
+	if access["state"] != "open" || access["access_expires_at"] != opened["access_expires_at"] {
+		t.Fatal("status lost original open deadline")
+	}
+	encoded, _ := json.Marshal(status)
+	if strings.Contains(string(encoded), "synthetic-only") || strings.Contains(string(encoded), "password") {
+		t.Fatal("status read disclosed login credentials")
+	}
+	other := b.call("GET", "/checkouts/"+id, "", 200)["data"].(map[string]any)["access"].(map[string]any)
+	if other["state"] != "used" {
+		t.Fatal("status read didn't distinguish other browser owner")
+	}
+}

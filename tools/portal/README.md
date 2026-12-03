@@ -4,6 +4,8 @@ Run from `atlas-api`:
 
 ```bash
 python3 -m unittest discover -s tools/portal -p 'test_*.py'
+npm ci --prefix tools/portal/browser --ignore-scripts
+node tools/portal/browser/node_modules/playwright/cli.js install chromium
 python3 tools/portal/stack.py
 ```
 
@@ -30,6 +32,12 @@ The required suite runs `go test -p=1 -race -count=1 -json ./...`, `go vet ./...
 `ATLAS_TEST_DATABASE_URL` and `ATLAS_REQUIRE_INTEGRATION=1`; they never load `.env`
 or use `DATABASE_URL` as a fallback. Ordinary `go test ./...` without explicit
 integration env may skip DB fixtures; that is **not** the required gate.
+
+CP08 API security tests also launch pinned Playwright/Chromium from
+`tools/portal/browser` against a disposable HTTPS server and actual API/DB. Missing
+Node/browser/dependencies fails, never skips those required assertions. This tests
+cookie/bootstrap/open-response-loss/RAW isolation, not the later CP11 SPA or CP12
+Traefik composition. The browser runner receives synthetic AP only over stdin.
 
 Package execution is serial (`-p=1`) because existing selection fixtures briefly
 register partial schemas that must not be enumerated by the migration CLI test.

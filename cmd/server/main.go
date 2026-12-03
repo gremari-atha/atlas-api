@@ -116,6 +116,7 @@ func main() {
 	var portalHandler *portal.Handler
 	if portalOptions != nil {
 		portalOptions.CheckoutRedis = redisClient
+		portalOptions.OTPCrypto = otpCrypto
 		portalHandler, err = portal.NewHandler(dbPool, *portalOptions)
 		if err != nil {
 			slog.Error("failed to initialize portal")

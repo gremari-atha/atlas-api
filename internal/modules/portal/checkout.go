@@ -97,6 +97,9 @@ func (h *Handler) createCheckout(w http.ResponseWriter, r *http.Request) {
 	if existing {
 		status = 200
 	}
+	if !h.accessView(w, r, &view) {
+		return
+	}
 	response.JSON(w, status, map[string]any{"data": view})
 }
 
@@ -110,6 +113,20 @@ func checkoutFailure(w http.ResponseWriter, r *http.Request, status int, code, r
 		result["data"] = data
 	}
 	response.JSON(w, status, result)
+}
+
+func (h *Handler) accessView(w http.ResponseWriter, r *http.Request, view *checkout.View) bool {
+	if view.FulfillmentState != "ready" {
+		view.Access = &checkout.AccessView{State: "unavailable"}
+		return true
+	}
+	access, err := h.access.Status(r.Context(), purchaseScope(r), view.ID)
+	if err != nil {
+		checkoutFailure(w, r, 503, "access_unavailable", view.SupportReference, nil)
+		return false
+	}
+	view.Access = &access
+	return true
 }
 
 func (h *Handler) trustedProxy(ip netip.Addr) bool {
@@ -175,6 +192,9 @@ func (h *Handler) readCheckout(w http.ResponseWriter, r *http.Request) {
 		fail(w, r, 503, "checkout_temporarily_unavailable")
 		return
 	}
+	if !h.accessView(w, r, &view) {
+		return
+	}
 	response.JSON(w, 200, map[string]any{"data": view})
 }
 
@@ -186,6 +206,9 @@ func (h *Handler) activeCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		fail(w, r, 503, "checkout_temporarily_unavailable")
+		return
+	}
+	if !h.accessView(w, r, &view) {
 		return
 	}
 	response.JSON(w, 200, map[string]any{"data": view})

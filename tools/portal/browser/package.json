@@ -1,0 +1,8 @@
+{
+  "name": "atlas-portal-api-browser-tests",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "playwright": "1.65.2"
+  }
+}

@@ -26,7 +26,9 @@ import (
 	"atlas-api/internal/middleware"
 	"atlas-api/internal/modules/catalog"
 	"atlas-api/internal/modules/checkout"
+	"atlas-api/internal/modules/portalaccess"
 	"atlas-api/internal/response"
+	"atlas-api/internal/security"
 
 	"github.com/go-chi/chi/v5"
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
@@ -38,6 +40,7 @@ import (
 )
 
 type Options struct {
+	OTPCrypto            *security.OTPCrypto
 	AtlasCreate          checkout.AtlasCreate
 	CheckoutBrowserLimit int
 	CheckoutIPLimit      int
@@ -52,6 +55,7 @@ type Options struct {
 }
 
 type Handler struct {
+	access         *portalaccess.Store
 	dueMu          sync.Mutex
 	dueAfter       string
 	fulfillment    *checkout.Fulfiller
@@ -88,6 +92,7 @@ func NewHandler(db *pgxpool.Pool, options Options) (*Handler, error) {
 	}
 	h := &Handler{db: db, origin: options.PublicOrigin, currentVersion: options.CurrentKeyVersion, keys: keys, browserMaxAge: options.BrowserMaxAge}
 	h.fulfillment = checkout.NewFulfiller(db, options.AtlasCreate)
+	h.access = portalaccess.NewStore(db, options.PublicOrigin, options.OTPCrypto)
 	if options.CheckoutBrowserLimit == 0 {
 		options.CheckoutBrowserLimit = 5
 	}
@@ -145,6 +150,13 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth *middleware.AuthMiddleware) 
 			r.With(h.Browser).Post("/checkouts", h.createCheckout)
 			r.With(h.Browser).Get("/checkouts/active", h.activeCheckout)
 			r.With(h.Browser).Get("/checkouts/{checkoutID}", h.readCheckout)
+			r.With(h.Browser).Post("/claims", h.claim)
+			r.With(h.Browser).Post("/checkouts/{checkoutID}/open", h.open)
+			r.With(h.Browser).Get("/checkouts/{checkoutID}/account", h.account)
+			r.With(h.Browser).Get("/checkouts/{checkoutID}/inbox", h.inbox)
+			r.With(h.Browser).Get("/checkouts/{checkoutID}/inbox/{messageID}", h.message)
+			r.With(h.Browser).Get("/checkouts/{checkoutID}/otp", h.otpCode)
+			r.With(h.Browser).Post("/checkouts/{checkoutID}/otp/copy", h.copyOTP)
 		})
 	})
 }

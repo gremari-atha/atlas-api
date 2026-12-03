@@ -2,6 +2,7 @@ import { chromium } from "playwright";
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import { navigate } from "./navigation.mjs";
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
 const input = JSON.parse(raw);
@@ -14,8 +15,8 @@ try {
 	for (const page of [a, b])
 		page.on("pageerror", (e) => errors.push(e.message));
 	await Promise.all([
-		a.goto(input.origin + "/capacity-shop"),
-		b.goto(input.origin + "/capacity-shop"),
+		navigate(a, input.origin + "/capacity-shop"),
+		navigate(b, input.origin + "/capacity-shop"),
 	]);
 	for (const page of [a, b]) {
 		await page
@@ -55,12 +56,16 @@ try {
 		"AP",
 	);
 	await a.getByLabel("Kode transaksi AP", { exact: true }).fill("");
-	await b.goto(input.origin + "/unknown-synthetic");
-	await b
-		.getByRole("alert")
-		.filter({ hasText: "Portal tidak ditemukan." })
-		.waitFor();
-	await b.goto(input.origin + "/capacity-shop");
+	const missing = await navigate(b, input.origin + "/unknown-synthetic");
+	if (input.true404) {
+		assert.equal(missing.status(), 404);
+	} else {
+		await b
+			.getByRole("alert")
+			.filter({ hasText: "Portal tidak ditemukan." })
+			.waitFor();
+	}
+	await navigate(b, input.origin + "/capacity-shop");
 	await b
 		.getByRole("status")
 		.filter({ hasText: "Browser siap" })
@@ -88,7 +93,7 @@ try {
 		),
 	);
 	assert.equal(csrf[0], csrf[1]);
-	await a.reload();
+	await navigate(a, a.url());
 	await a
 		.getByRole("status")
 		.filter({ hasText: "Browser siap" })
@@ -102,7 +107,7 @@ try {
 		Object.defineProperty(navigator, "locks", { value: undefined }),
 	);
 	const c = await unsupported.newPage();
-	await c.goto(input.origin + "/capacity-shop");
+	await navigate(c, input.origin + "/capacity-shop");
 	await c.getByText(/Browser ini tidak mendukung pembelian/).waitFor();
 	await c.getByRole("heading", { name: "Katalog", exact: true }).waitFor();
 	const loss = await browser.newContext({ ignoreHTTPSErrors: true });
@@ -117,7 +122,7 @@ try {
 		await route.fetch();
 		await route.abort("failed");
 	});
-	await d.goto(input.origin + "/capacity-shop");
+	await navigate(d, input.origin + "/capacity-shop");
 	await d
 		.getByText("Sesi belum siap. Coba inisialisasi ulang.", { exact: true })
 		.waitFor();
@@ -135,7 +140,7 @@ try {
 		headers.cookie = "";
 		await route.fulfill({ response: await route.fetch({ headers }) });
 	});
-	await noCookies.goto(input.origin + "/capacity-shop");
+	await navigate(noCookies, input.origin + "/capacity-shop");
 	await noCookies.getByText(/Cookie browser tidak tersedia/).waitFor();
 	assert.equal(
 		await noCookies

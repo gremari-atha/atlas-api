@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -122,6 +123,24 @@ func main() {
 			slog.Error("failed to initialize portal")
 			os.Exit(1)
 		}
+	}
+	var portalInternalServer *http.Server
+	if portalHandler != nil {
+		addr := os.Getenv("PORTAL_INTERNAL_ADDR")
+		if addr == "" {
+			addr = "127.0.0.1:5002"
+		}
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			slog.Error("failed to bind internal portal navigation listener")
+			os.Exit(1)
+		}
+		portalInternalServer = &http.Server{Handler: portalHandler.InternalHandler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 8192}
+		go func() {
+			if err := portalInternalServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("internal portal navigation listener stopped")
+			}
+		}()
 	}
 
 	slog.Info("atlas monolith foundation initialized successfully")
@@ -311,6 +330,9 @@ func main() {
 	// Shutdown HTTP Server gracefully
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		slog.Error("HTTP server shutdown error", "err", err)
+	}
+	if portalInternalServer != nil {
+		_ = portalInternalServer.Shutdown(shutdownCtx)
 	}
 
 	// Shutdown Asynq worker server

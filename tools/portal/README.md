@@ -85,3 +85,14 @@ scenarios exercise actual Go routes and signed synthetic provider events,
 including QR PNG decode, success/failed/unknown states and fixed account access.
 `PORTAL_SPA_ARTIFACT_DIR` optionally saves synthetic light/dark screenshots.
 See [CP11](checkpoints/CP11.md). Container/proxy/restart validation remains CP12.
+
+CP12 requires the sibling portal Docker build context and local Docker access.
+`stack.py` passes only its owned network name to the container scenario: actual
+API/static images, Traefik HTTPS, bridge-bound synthetic HTTPS Notipay, existing
+worker, sales-off pending fulfillment, restart/replay and whole DB+Media restore.
+Only UUID-named test containers/images/volumes are cleaned up. Internal navigation
+port5002 is never published. See [CP12](checkpoints/CP12.md).
+
+On resource-constrained hosts use `bun run test --maxWorkers=2` for the **full**
+dashboard suite. This bounds file workers, not test coverage or assertions; do
+not replace a full gate with selected files or enlarged assertion timeouts.

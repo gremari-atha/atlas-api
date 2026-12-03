@@ -77,6 +77,7 @@ def main():
         ["go", "test", "-p=1", "-race", "-count=1", "-json", "./..."],
         ["go", "vet", "./..."],
         ["go", "build", "./cmd/server", "./cmd/migrate"],
+        ["node", "--test", "tools/portal/browser/navigation.test.mjs"],
     ]
     if args.test_run:
         commands[0][-1:-1] = ["-run", args.test_run]

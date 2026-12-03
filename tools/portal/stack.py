@@ -52,6 +52,7 @@ def main():
                 thread.start()
                 try:
                     gate_env = dict(env, TEST_DATABASE_URL=db_url, TEST_REDIS_URL=redis_url,
+                                    PORTAL_TEST_NETWORK=project + "_default",
                                     TEST_NOTIPAY_ORIGIN=f"http://127.0.0.1:{fixture.server_port}")
                     command = [sys.executable, str(Path(__file__).with_name("gate.py"))]
                     if args.test_run:

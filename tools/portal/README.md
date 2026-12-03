@@ -78,3 +78,10 @@ tenant routes and the disposable database, not mocked browser API responses.
 Install dashboard dependencies first. Optional `PORTAL_DASHBOARD_ARTIFACT_DIR`
 saves synthetic screenshots only; it must point to an owned evidence directory.
 The fixture has no actual credentials, provider payments or outgoing messages.
+
+CP11 also builds the sibling `atlas-portal`; install its locked dependencies with
+`bun install --frozen-lockfile --ignore-scripts` first. The public SPA browser
+scenarios exercise actual Go routes and signed synthetic provider events,
+including QR PNG decode, success/failed/unknown states and fixed account access.
+`PORTAL_SPA_ARTIFACT_DIR` optionally saves synthetic light/dark screenshots.
+See [CP11](checkpoints/CP11.md). Container/proxy/restart validation remains CP12.

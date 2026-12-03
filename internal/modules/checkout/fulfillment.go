@@ -48,7 +48,7 @@ func (f *Fulfiller) Process(ctx context.Context, tenant string, id uuid.UUID) er
 	var task attempt
 	var started *time.Time
 	var previous *uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT payment_state,fulfillment_state,purge_after>NOW(),attempt_token,generation,attempt_started_at,COALESCE(attempt_started_at<=NOW()-INTERVAL '60 seconds',false)
+	err = tx.QueryRow(ctx, `SELECT payment_state,fulfillment_state,purge_after>clock_timestamp(),attempt_token,generation,attempt_started_at,COALESCE(attempt_started_at<=NOW()-INTERVAL '60 seconds',false)
 		FROM `+database.TenantTable(tenant, "portal_checkout")+` WHERE id=$1 FOR UPDATE`, id).Scan(&payment, &state, &live, &previous, &task.generation, &started, &stale)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -108,7 +108,7 @@ func (f *Fulfiller) execute(ctx context.Context, tenant string, task attempt) er
 	var input transaction.PortalCreate
 	var snapshot catalog.SaleSnapshot
 	var profile *int64
-	err = tx.QueryRow(bounded, `SELECT c.attempt_token,c.generation,c.payment_state,c.fulfillment_state,c.purge_after>NOW(),c.ap_id,c.customer_name,c.product_variant_id,c.total,c.snapshot,r.profile_id
+	err = tx.QueryRow(bounded, `SELECT c.attempt_token,c.generation,c.payment_state,c.fulfillment_state,c.purge_after>clock_timestamp(),c.ap_id,c.customer_name,c.product_variant_id,c.total,c.snapshot,r.profile_id
 		FROM `+database.TenantTable(tenant, "portal_checkout")+` c LEFT JOIN `+database.TenantTable(tenant, "portal_reservation")+` r ON r.checkout_id=c.id AND r.state='held' WHERE c.id=$1 FOR UPDATE OF c`, task.id).Scan(&token, &generation, &payment, &state, &live, &input.ID, &input.Customer, &input.VariantID, &input.Total, &snapshot, &profile)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -174,7 +174,7 @@ func (f *Fulfiller) reconcile(ctx context.Context, tenant string, task attempt, 
 	var generation int64
 	var state string
 	var live, exists bool
-	err = tx.QueryRow(ctx, `SELECT attempt_token,generation,fulfillment_state,purge_after>NOW(),EXISTS(SELECT 1 FROM `+database.TenantTable(tenant, "transaction_ts")+` t WHERE t.id=c.ap_id)
+	err = tx.QueryRow(ctx, `SELECT attempt_token,generation,fulfillment_state,purge_after>clock_timestamp(),EXISTS(SELECT 1 FROM `+database.TenantTable(tenant, "transaction_ts")+` t WHERE t.id=c.ap_id)
 		FROM `+database.TenantTable(tenant, "portal_checkout")+` c WHERE id=$1 FOR UPDATE`, task.id).Scan(&token, &generation, &state, &live, &exists)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil

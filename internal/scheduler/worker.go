@@ -24,6 +24,7 @@ type WorkerServer struct {
 	redisOpt      asynq.RedisConnOpt
 	mediaRecovery func(context.Context) error
 	portalTick    func(context.Context) error
+	portalCleanup func(context.Context) error
 	periodic      *asynq.Scheduler
 }
 
@@ -52,6 +53,23 @@ func NewWorkerServer(redisURL string, dbPool *pgxpool.Pool, wsHub *websocket.Hub
 
 const TypeMediaRecovery = "portal:media-recovery"
 const TypePortalTick = "portal:tick"
+const TypePortalCleanup = "portal:cleanup"
+
+func (w *WorkerServer) SetPortalCleanup(cleanup func(context.Context) error) {
+	w.portalCleanup = cleanup
+}
+func (w *WorkerServer) HandlePortalCleanup(ctx context.Context, t *asynq.Task) error {
+	if w.portalCleanup == nil {
+		return nil
+	}
+	if len(t.Payload()) != 0 {
+		return fmt.Errorf("invalid portal cleanup payload: %w", asynq.SkipRetry)
+	}
+	if err := w.portalCleanup(ctx); err != nil {
+		return fmt.Errorf("portal cleanup unavailable")
+	}
+	return nil
+}
 
 func (w *WorkerServer) SetPortalTick(tick func(context.Context) error) { w.portalTick = tick }
 
@@ -84,6 +102,9 @@ func (w *WorkerServer) Start() error {
 	if w.portalTick != nil {
 		mux.HandleFunc(TypePortalTick, w.HandlePortalTick)
 	}
+	if w.portalCleanup != nil {
+		mux.HandleFunc(TypePortalCleanup, w.HandlePortalCleanup)
+	}
 	if w.mediaRecovery != nil {
 		mux.HandleFunc(TypeMediaRecovery, func(ctx context.Context, t *asynq.Task) error {
 			if err := w.mediaRecovery(ctx); err != nil {
@@ -97,8 +118,8 @@ func (w *WorkerServer) Start() error {
 	if err := w.asynqServer.Start(mux); err != nil {
 		return err
 	}
-	if w.mediaRecovery != nil || w.portalTick != nil {
-		w.periodic = asynq.NewScheduler(w.redisOpt, nil)
+	if w.mediaRecovery != nil || w.portalTick != nil || w.portalCleanup != nil {
+		w.periodic = asynq.NewScheduler(w.redisOpt, &asynq.SchedulerOpts{Location: time.UTC})
 		if w.mediaRecovery != nil {
 			if _, err := w.periodic.Register("@every 1m", asynq.NewTask(TypeMediaRecovery, nil), asynq.Timeout(45*time.Second), asynq.Unique(50*time.Second)); err != nil {
 				w.asynqServer.Shutdown()
@@ -107,6 +128,12 @@ func (w *WorkerServer) Start() error {
 		}
 		if w.portalTick != nil {
 			if _, err := w.periodic.Register("@every 10s", asynq.NewTask(TypePortalTick, nil), asynq.Timeout(90*time.Second), asynq.MaxRetry(3), asynq.Unique(8*time.Second)); err != nil {
+				w.asynqServer.Shutdown()
+				return err
+			}
+		}
+		if w.portalCleanup != nil {
+			if _, err := w.periodic.Register("15 3 * * *", asynq.NewTask(TypePortalCleanup, nil), asynq.Timeout(90*time.Second), asynq.MaxRetry(3), asynq.Unique(8*time.Second)); err != nil {
 				w.asynqServer.Shutdown()
 				return err
 			}
@@ -123,6 +150,16 @@ func (w *WorkerServer) Start() error {
 			client.Close()
 			if err != nil {
 				slog.Warn("portal startup tick enqueue unavailable; periodic recovery remains registered")
+			}
+		}
+		if w.portalCleanup != nil {
+			client := asynq.NewClient(w.redisOpt)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, err := client.EnqueueContext(ctx, asynq.NewTask(TypePortalCleanup, nil), asynq.Timeout(90*time.Second), asynq.MaxRetry(3), asynq.Unique(8*time.Second))
+			cancel()
+			client.Close()
+			if err != nil {
+				slog.Warn("portal startup cleanup enqueue unavailable; periodic recovery remains registered")
 			}
 		}
 	}

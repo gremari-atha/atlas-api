@@ -50,7 +50,7 @@ func (p *Processor) Process(ctx context.Context, tenant string, id uuid.UUID) er
 	var task work
 	var due, unleased bool
 	err = tx.QueryRow(ctx, `SELECT c.portal_id,c.payment_config_id,c.notipay_id,c.notipay_idempotency_key,c.notipay_reference,c.notipay_request,c.principal,c.payment_state,c.generation,p.merchant_code,
-		(c.next_action_at IS NOT NULL AND c.next_action_at<=NOW() AND c.purge_after>NOW()),(c.lease_until IS NULL OR c.lease_until<=NOW())
+		(c.next_action_at IS NOT NULL AND c.next_action_at<=NOW() AND c.purge_after>clock_timestamp()),(c.lease_until IS NULL OR c.lease_until<=NOW())
 		FROM `+database.TenantTable(tenant, "portal_checkout")+` c JOIN `+database.TenantTable(tenant, "portal_payment_config")+` p ON p.id=c.payment_config_id WHERE c.id=$1 FOR UPDATE OF c`, id).Scan(&task.portalID, &task.config, &task.providerID, &task.key, &task.reference, &task.body, &task.principal, &task.state, &task.generation, &task.merchant, &due, &unleased)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -94,7 +94,7 @@ func (p *Processor) finish(ctx context.Context, tenant string, task work, paymen
 	var owner *uuid.UUID
 	var providerID *string
 	var version int64
-	err = tx.QueryRow(ctx, `SELECT payment_state,fulfillment_state,generation,lease_owner,notipay_id,payment_version FROM `+database.TenantTable(tenant, "portal_checkout")+` WHERE id=$1 AND purge_after>NOW() FOR UPDATE`, task.id).Scan(&current, &state, &generation, &owner, &providerID, &version)
+	err = tx.QueryRow(ctx, `SELECT payment_state,fulfillment_state,generation,lease_owner,notipay_id,payment_version FROM `+database.TenantTable(tenant, "portal_checkout")+` WHERE id=$1 AND purge_after>clock_timestamp() FOR UPDATE`, task.id).Scan(&current, &state, &generation, &owner, &providerID, &version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}

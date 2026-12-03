@@ -151,6 +151,7 @@ func main() {
 	}
 	if portalHandler != nil && os.Getenv("PORTAL_JOBS_ENABLED") == "true" {
 		workerServer.SetPortalTick(portalHandler.ProcessDue)
+		workerServer.SetPortalCleanup(portalHandler.Cleanup)
 	}
 	if err := workerServer.Start(); err != nil {
 		slog.Error("failed to start asynq worker server", "err", err)

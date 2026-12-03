@@ -55,6 +55,9 @@ type Options struct {
 }
 
 type Handler struct {
+	cleanupMu      sync.Mutex
+	cleanupAfter   string
+	cleanupNext    time.Time
 	access         *portalaccess.Store
 	dueMu          sync.Mutex
 	dueAfter       string

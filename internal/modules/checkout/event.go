@@ -40,7 +40,7 @@ func (s *Store) AcceptEvent(ctx context.Context, tenant string, portal uuid.UUID
 	}
 	defer tx.Rollback(ctx)
 	var id, scope uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT id,notipay_scope_id FROM `+database.TenantTable(tenant, "portal_checkout")+` WHERE portal_id=$1 AND notipay_reference=$2 AND purge_after>NOW() FOR UPDATE`, portal, event.Payment.Reference).Scan(&id, &scope)
+	err = tx.QueryRow(ctx, `SELECT id,notipay_scope_id FROM `+database.TenantTable(tenant, "portal_checkout")+` WHERE portal_id=$1 AND notipay_reference=$2 AND purge_after>clock_timestamp() FOR UPDATE`, portal, event.Payment.Reference).Scan(&id, &scope)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}

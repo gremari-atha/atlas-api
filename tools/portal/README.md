@@ -59,6 +59,9 @@ synthetic TLS HTTP ledger/barrier tests for lost responses, original intent retr
 safe projections, Redis outages and concurrency; see [CHECKOUT.md](CHECKOUT.md).
 CP07 adds real signed HTTP ingress, provider in-flight barriers, actual Asynq
 startup and subprocess crash/recovery coverage; see [FULFILLMENT.md](FULFILLMENT.md).
+CP08 adds browser-bound account/inbox/OTP access; see [ACCESS.md](ACCESS.md).
+CP09 adds bounded cleanup/startup recovery and actual native retention tests;
+see [RETENTION.md](RETENTION.md).
 The fixture contract is based on
 sibling `atlas-notipay/docs/{payment-api.md,webhooks.md,openapi.yaml}`, not a proof
 of live provider payments. No fake test endpoint is added to the production API.

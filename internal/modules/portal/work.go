@@ -82,6 +82,9 @@ func (h *Handler) ProcessDue(ctx context.Context) error {
 			}
 		}
 	}
+	if err := h.cleanup(ctx, false); err != nil {
+		failed = true
+	}
 	if failed {
 		return errors.New("portal due processing unavailable")
 	}

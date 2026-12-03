@@ -49,11 +49,13 @@ intent409. It generates **no payable QR** and contacts no provider. It does not 
 implement signed event delivery or persistence across fixture restart. CP06 adds
 synthetic TLS HTTP ledger/barrier tests for lost responses, original intent retry,
 safe projections, Redis outages and concurrency; see [CHECKOUT.md](CHECKOUT.md).
-Signed delivery belongs to CP07. The fixture contract is based on
+CP07 adds real signed HTTP ingress, provider in-flight barriers, actual Asynq
+startup and subprocess crash/recovery coverage; see [FULFILLMENT.md](FULFILLMENT.md).
+The fixture contract is based on
 sibling `atlas-notipay/docs/{payment-api.md,webhooks.md,openapi.yaml}`, not a proof
 of live provider payments. No fake test endpoint is added to the production API.
 
-The harness currently covers API baseline only. Dashboard test/build/typecheck
+The harness covers the API baseline and implemented portal checkpoints. Dashboard test/build/typecheck
 commands run separately from `atlas-dashboard` (`bun run test`, `bun run build`,
 `bun x --no-install tsc --noEmit`). HTTPS proxy and browser composition are added
 when their production components exist (CP10–12).

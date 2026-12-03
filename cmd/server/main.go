@@ -113,6 +113,15 @@ func main() {
 		os.Exit(1)
 	}
 	defer redisClient.Close()
+	var portalHandler *portal.Handler
+	if portalOptions != nil {
+		portalOptions.CheckoutRedis = redisClient
+		portalHandler, err = portal.NewHandler(dbPool, *portalOptions)
+		if err != nil {
+			slog.Error("failed to initialize portal")
+			os.Exit(1)
+		}
+	}
 
 	slog.Info("atlas monolith foundation initialized successfully")
 
@@ -138,6 +147,9 @@ func main() {
 	}
 	if mediaHandler != nil {
 		workerServer.SetMediaRecovery(mediaHandler.Recover)
+	}
+	if portalHandler != nil && os.Getenv("PORTAL_JOBS_ENABLED") == "true" {
+		workerServer.SetPortalTick(portalHandler.ProcessDue)
 	}
 	if err := workerServer.Start(); err != nil {
 		slog.Error("failed to start asynq worker server", "err", err)
@@ -191,13 +203,7 @@ func main() {
 
 	// Portal is opt-in while its remaining checkpoints are implemented. Missing
 	// operator origin/key is a startup error, never plaintext/tenant-auth fallback.
-	if portalOptions != nil {
-		portalOptions.CheckoutRedis = redisClient
-		portalHandler, err := portal.NewHandler(dbPool, *portalOptions)
-		if err != nil {
-			slog.Error("failed to initialize portal", "err", err)
-			os.Exit(1)
-		}
+	if portalHandler != nil {
 		portalHandler.RegisterRoutes(r, auth)
 		mediaHandler.RegisterRoutes(r, auth)
 	}

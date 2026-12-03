@@ -62,6 +62,15 @@ func newPortalFixture(t *testing.T) *portalFixture {
 	if err := tenant.RunTenantMigrations(dbURL, "portal_http"); err != nil {
 		t.Fatal(err)
 	}
+	// Keep real hypertables/policies installed, but do not let autonomous
+	// Timescale jobs mutate their catalogs during this disposable schema's DDL
+	// teardown. Portal worker tests run their own actual Asynq jobs explicitly.
+	if _, err := pool.Exec(context.Background(), `SELECT alter_job(j.job_id,scheduled=>false)
+		FROM timescaledb_information.jobs j
+		WHERE j.hypertable_schema='portal_http' OR j.hypertable_name IN
+		(SELECT materialization_hypertable_name FROM timescaledb_information.continuous_aggregates WHERE view_schema='portal_http')`); err != nil {
+		t.Fatal(err)
+	}
 	handler, err := portal.NewHandler(pool, portal.Options{
 		PublicOrigin:      "https://portal.example.test",
 		CurrentKeyVersion: 1,

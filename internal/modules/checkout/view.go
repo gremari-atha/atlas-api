@@ -69,7 +69,11 @@ func (s *Store) Read(ctx context.Context, scope Scope, id uuid.UUID) (View, erro
 
 func (s *Store) Active(ctx context.Context, scope Scope) (View, error) {
 	var id uuid.UUID
-	err := s.db.QueryRow(ctx, `SELECT id FROM `+database.TenantTable(scope.Tenant, "portal_checkout")+` WHERE portal_id=$1 AND browser_id=$2 AND holds_capacity AND purge_after>NOW() ORDER BY created_at DESC LIMIT 1`, scope.PortalID, scope.BrowserID).Scan(&id)
+	err := s.db.QueryRow(ctx, `SELECT c.id FROM `+database.TenantTable(scope.Tenant, "portal_checkout")+` c
+		LEFT JOIN `+database.TenantTable(scope.Tenant, "portal_access")+` a ON a.checkout_id=c.id
+		WHERE c.portal_id=$1 AND c.browser_id=$2 AND c.purge_after>NOW()
+		AND (c.holds_capacity OR (c.fulfillment_state='ready' AND (a.opened_at IS NULL OR (a.owner_browser_id=$2 AND a.access_expires_at>NOW()))))
+		ORDER BY c.holds_capacity DESC,c.created_at DESC LIMIT 1`, scope.PortalID, scope.BrowserID).Scan(&id)
 	if err != nil {
 		return View{}, err
 	}

@@ -23,6 +23,7 @@ type WorkerServer struct {
 	asynqServer   *asynq.Server
 	redisOpt      asynq.RedisConnOpt
 	mediaRecovery func(context.Context) error
+	portalTick    func(context.Context) error
 	periodic      *asynq.Scheduler
 }
 
@@ -50,6 +51,22 @@ func NewWorkerServer(redisURL string, dbPool *pgxpool.Pool, wsHub *websocket.Hub
 }
 
 const TypeMediaRecovery = "portal:media-recovery"
+const TypePortalTick = "portal:tick"
+
+func (w *WorkerServer) SetPortalTick(tick func(context.Context) error) { w.portalTick = tick }
+
+func (w *WorkerServer) HandlePortalTick(ctx context.Context, t *asynq.Task) error {
+	if w.portalTick == nil {
+		return nil
+	}
+	if len(t.Payload()) != 0 {
+		return fmt.Errorf("invalid portal tick payload: %w", asynq.SkipRetry)
+	}
+	if err := w.portalTick(ctx); err != nil {
+		return fmt.Errorf("portal due processing unavailable")
+	}
+	return nil
+}
 
 // SetMediaRecovery injects the Media lifecycle before Start. Keeping it optional
 // leaves existing workers unchanged when portal features are off.
@@ -64,6 +81,9 @@ func (w *WorkerServer) Start() error {
 	mux.HandleFunc(TypeAccountSubsEndNotify, w.HandleAccountSubsEndNotify)
 	mux.HandleFunc(TypeSubsEndDisable, w.HandleSubsEndDisable)
 	mux.HandleFunc(TypeNetflixResetPassword, w.HandleNetflixResetPassword)
+	if w.portalTick != nil {
+		mux.HandleFunc(TypePortalTick, w.HandlePortalTick)
+	}
 	if w.mediaRecovery != nil {
 		mux.HandleFunc(TypeMediaRecovery, func(ctx context.Context, t *asynq.Task) error {
 			if err := w.mediaRecovery(ctx); err != nil {
@@ -77,15 +97,33 @@ func (w *WorkerServer) Start() error {
 	if err := w.asynqServer.Start(mux); err != nil {
 		return err
 	}
-	if w.mediaRecovery != nil {
+	if w.mediaRecovery != nil || w.portalTick != nil {
 		w.periodic = asynq.NewScheduler(w.redisOpt, nil)
-		if _, err := w.periodic.Register("@every 1m", asynq.NewTask(TypeMediaRecovery, nil), asynq.Timeout(45*time.Second), asynq.Unique(50*time.Second)); err != nil {
-			w.asynqServer.Shutdown()
-			return err
+		if w.mediaRecovery != nil {
+			if _, err := w.periodic.Register("@every 1m", asynq.NewTask(TypeMediaRecovery, nil), asynq.Timeout(45*time.Second), asynq.Unique(50*time.Second)); err != nil {
+				w.asynqServer.Shutdown()
+				return err
+			}
+		}
+		if w.portalTick != nil {
+			if _, err := w.periodic.Register("@every 10s", asynq.NewTask(TypePortalTick, nil), asynq.Timeout(90*time.Second), asynq.MaxRetry(3), asynq.Unique(8*time.Second)); err != nil {
+				w.asynqServer.Shutdown()
+				return err
+			}
 		}
 		if err := w.periodic.Start(); err != nil {
 			w.asynqServer.Shutdown()
 			return err
+		}
+		if w.portalTick != nil {
+			client := asynq.NewClient(w.redisOpt)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, err := client.EnqueueContext(ctx, asynq.NewTask(TypePortalTick, nil), asynq.Timeout(90*time.Second), asynq.MaxRetry(3), asynq.Unique(8*time.Second))
+			cancel()
+			client.Close()
+			if err != nil {
+				slog.Warn("portal startup tick enqueue unavailable; periodic recovery remains registered")
+			}
 		}
 	}
 	return nil

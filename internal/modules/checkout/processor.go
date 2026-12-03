@@ -3,7 +3,6 @@ package checkout
 import (
 	"context"
 	"errors"
-	"time"
 
 	"atlas-api/internal/database"
 	"atlas-api/internal/modules/accountselection"
@@ -129,48 +128,15 @@ func (p *Processor) finish(ctx context.Context, tenant string, task work, paymen
 		}
 		return tx.Commit(ctx)
 	}
-	if !validPayment(payment) || payment.MerchantCode != task.merchant || payment.Amount != task.principal || payment.Reference != task.reference || (providerID != nil && *providerID != payment.ID) {
-		return p.unknownResult(ctx, tx, tenant, task.id, "payment_mismatch")
+	changed, err := applyPayment(ctx, tx, tenant, task.id, payment)
+	if errors.Is(err, ErrPaymentMismatch) || errors.Is(err, ErrPaymentVersionConflict) {
+		return p.unknownResult(ctx, tx, tenant, task.id, err.Error())
 	}
-	if providerID != nil {
-		var matches bool
-		if err := tx.QueryRow(ctx, `SELECT total=$2 AND unique_code=$3 AND expires_at=$4 AND checking_ends_at=$5 AND qris_payload=$6 FROM `+database.TenantTable(tenant, "portal_checkout")+` WHERE id=$1`, task.id, payment.Total, payment.UniqueCode, payment.ExpiresAt, payment.CheckingEndsAt, payment.QRISPayload).Scan(&matches); err != nil {
-			return err
-		}
-		if !matches {
-			return p.unknownResult(ctx, tx, tenant, task.id, "payment_mismatch")
-		}
-	}
-	if payment.StatusVersion <= version || current == "succeeded" || current == "expired" {
-		if _, err := tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "portal_checkout")+` SET lease_owner=NULL,lease_until=NULL,next_action_at=CASE WHEN payment_state IN ('pending','verifying') THEN NOW()+INTERVAL '5 seconds' ELSE next_action_at END WHERE id=$1`, task.id); err != nil {
-			return err
-		}
-		return tx.Commit(ctx)
-	}
-	nextState := payment.Status
-	if nextState == "success" {
-		nextState = "succeeded"
-	}
-	if current == "verifying" && nextState == "pending" {
-		return p.unknownResult(ctx, tx, tenant, task.id, "payment_version_conflict")
-	}
-	next := time.Now().UTC().Add(5 * time.Second)
-	var nextAction *time.Time = &next
-	if nextState == "succeeded" {
-		now := time.Now().UTC()
-		nextAction = &now
-	}
-	if nextState == "expired" {
-		nextAction = nil
-	}
-	_, err = tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "portal_checkout")+` SET notipay_id=$2,unique_code=$3,total=$4,qris_payload=$5,merchant_name=$6,expires_at=$7,checking_ends_at=$8,payment_state=$9,payment_version=$10,next_action_at=$11,lease_owner=NULL,lease_until=NULL,last_error_code=NULL,updated_at=NOW() WHERE id=$1`, task.id, payment.ID, payment.UniqueCode, payment.Total, payment.QRISPayload, payment.MerchantName, payment.ExpiresAt, payment.CheckingEndsAt, nextState, payment.StatusVersion, nextAction)
 	if err != nil {
 		return err
 	}
-	if nextState == "expired" {
-		if err := accountselection.EndReservation(ctx, tx, tenant, task.id, "released", "payment_expired"); err != nil {
-			return err
-		}
+	if _, err := tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "portal_checkout")+` SET lease_owner=NULL,lease_until=NULL,next_action_at=CASE WHEN NOT $2 AND payment_state IN ('pending','verifying') THEN NOW()+INTERVAL '5 seconds' ELSE next_action_at END WHERE id=$1`, task.id, changed); err != nil {
+		return err
 	}
 	return tx.Commit(ctx)
 }

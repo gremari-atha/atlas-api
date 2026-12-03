@@ -91,6 +91,17 @@ func (h *Handler) publicSecurity(next http.Handler) http.Handler {
 	})
 }
 
+// Public CORS isolation includes unknown paths and provider ingress, independent
+// of browser-only Origin/CSRF policy on the storefront subtree.
+func publicCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, name := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Access-Control-Allow-Headers", "Access-Control-Allow-Methods"} {
+			w.Header().Del(name)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (h *Handler) trustedBrowserMutation(w http.ResponseWriter, r *http.Request) bool {
 	if r.Header.Get("Origin") != h.origin {
 		fail(w, r, 403, "origin_denied")

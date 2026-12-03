@@ -35,6 +35,29 @@ type Payment struct {
 	CheckingEndsAt time.Time `json:"checking_ends_at"`
 }
 
+// UnmarshalJSON rejects absent/null required values rather than turning a
+// missing unique_code into a valid zero. Unknown private provider fields are
+// intentionally ignored and never retained in our normalized payment snapshot.
+func (p *Payment) UnmarshalJSON(raw []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for _, name := range []string{"id", "kind", "merchant_code", "mode", "reference_id", "amount", "unique_code", "total", "status", "status_version", "created_at", "expires_at", "checking_ends_at"} {
+		value, exists := fields[name]
+		if !exists || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return errors.New("invalid payment snapshot")
+		}
+	}
+	type plain Payment
+	var value plain
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	*p = Payment(value)
+	return nil
+}
+
 var ErrProviderUnknown = errors.New("payment result unknown")
 
 // ProviderRejection proves only that this HTTP attempt was rejected. It does

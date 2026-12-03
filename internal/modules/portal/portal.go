@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"atlas-api/internal/database"
@@ -37,6 +38,7 @@ import (
 )
 
 type Options struct {
+	AtlasCreate          checkout.AtlasCreate
 	CheckoutBrowserLimit int
 	CheckoutIPLimit      int
 	TrustedProxyCIDRs    []string
@@ -50,6 +52,9 @@ type Options struct {
 }
 
 type Handler struct {
+	dueMu          sync.Mutex
+	dueAfter       string
+	fulfillment    *checkout.Fulfiller
 	trustedProxies []netip.Prefix
 	checkouts      *checkout.Store
 	payments       *checkout.Processor
@@ -82,6 +87,7 @@ func NewHandler(db *pgxpool.Pool, options Options) (*Handler, error) {
 		return nil, errors.New("portal browser lifetime must be between one hour and one year")
 	}
 	h := &Handler{db: db, origin: options.PublicOrigin, currentVersion: options.CurrentKeyVersion, keys: keys, browserMaxAge: options.BrowserMaxAge}
+	h.fulfillment = checkout.NewFulfiller(db, options.AtlasCreate)
 	if options.CheckoutBrowserLimit == 0 {
 		options.CheckoutBrowserLimit = 5
 	}
@@ -124,10 +130,12 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth *middleware.AuthMiddleware) 
 	})
 	r.Route("/_portal-api", func(r chi.Router) {
 		r.Use(noStore)
-		r.Use(h.publicSecurity)
+		r.Use(publicCORS)
 		r.NotFound(func(w http.ResponseWriter, r *http.Request) { fail(w, r, 404, "not_found") })
 		r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) { fail(w, r, 405, "method_not_allowed") })
+		r.Post("/v1/webhooks/notipay/{portalID}", h.notipayWebhook)
 		r.Route("/v1/portals/{slug}", func(r chi.Router) {
+			r.Use(h.publicSecurity)
 			r.Use(h.portalScope)
 			r.Get("/config", h.publicConfig)
 			r.Post("/bootstrap", h.bootstrap)

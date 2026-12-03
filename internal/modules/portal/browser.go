@@ -26,6 +26,7 @@ type portalIdentity struct {
 	Tenant string
 }
 type portalContextKey struct{}
+type browserContextKey struct{}
 
 func identity(r *http.Request) portalIdentity {
 	return r.Context().Value(portalContextKey{}).(portalIdentity)
@@ -153,7 +154,7 @@ func (h *Handler) Browser(next http.Handler) http.Handler {
 			fail(w, r, 503, "browser_unavailable")
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), browserContextKey{}, id)))
 	})
 }
 

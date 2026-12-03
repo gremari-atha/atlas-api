@@ -192,6 +192,7 @@ func main() {
 	// Portal is opt-in while its remaining checkpoints are implemented. Missing
 	// operator origin/key is a startup error, never plaintext/tenant-auth fallback.
 	if portalOptions != nil {
+		portalOptions.CheckoutRedis = redisClient
 		portalHandler, err := portal.NewHandler(dbPool, *portalOptions)
 		if err != nil {
 			slog.Error("failed to initialize portal", "err", err)

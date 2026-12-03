@@ -46,8 +46,10 @@ portal HTTP, worker and browser coverage rather than infer it from CP00.
 Notipay fixture coverage currently includes authenticated qris_payload
 create/read, principal + synthetic unique37, stable intent replay and changed
 intent409. It generates **no payable QR** and contacts no provider. It does not yet
-implement signed event delivery, persistence across fixture restart, or injected
-timeout/replay cases: those belong to CP06/07. The fixture contract is based on
+implement signed event delivery or persistence across fixture restart. CP06 adds
+synthetic TLS HTTP ledger/barrier tests for lost responses, original intent retry,
+safe projections, Redis outages and concurrency; see [CHECKOUT.md](CHECKOUT.md).
+Signed delivery belongs to CP07. The fixture contract is based on
 sibling `atlas-notipay/docs/{payment-api.md,webhooks.md,openapi.yaml}`, not a proof
 of live provider payments. No fake test endpoint is added to the production API.
 

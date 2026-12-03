@@ -6,13 +6,32 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
 // OptionsFromEnv reads only operator configuration already present in the
 // process; it never loads files or aliases the OTP encryption key.
 func OptionsFromEnv() (Options, error) {
-	options := Options{PublicOrigin: os.Getenv("PORTAL_PUBLIC_ORIGIN"), CurrentKeyVersion: 1, Keys: map[int][]byte{}}
+	options := Options{PublicOrigin: os.Getenv("PORTAL_PUBLIC_ORIGIN"), NotipayOrigin: os.Getenv("PORTAL_NOTIPAY_ORIGIN"), CurrentKeyVersion: 1, Keys: map[int][]byte{}}
+	for _, setting := range []struct {
+		name  string
+		value *int
+		max   int
+	}{{"PORTAL_CHECKOUT_BROWSER_LIMIT", &options.CheckoutBrowserLimit, 1000}, {"PORTAL_CHECKOUT_IP_LIMIT", &options.CheckoutIPLimit, 10000}} {
+		if raw := os.Getenv(setting.name); raw != "" {
+			value, err := strconv.Atoi(raw)
+			if err != nil || value < 1 || value > setting.max {
+				return options, errors.New("invalid " + setting.name)
+			}
+			*setting.value = value
+		}
+	}
+	if raw := os.Getenv("PORTAL_TRUSTED_PROXY_CIDRS"); raw != "" {
+		for _, cidr := range strings.Split(raw, ",") {
+			options.TrustedProxyCIDRs = append(options.TrustedProxyCIDRs, strings.TrimSpace(cidr))
+		}
+	}
 	if value := os.Getenv("PORTAL_SECRETS_KEY_VERSION"); value != "" {
 		version, err := strconv.Atoi(value)
 		if err != nil || version < 1 {

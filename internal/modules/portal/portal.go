@@ -14,6 +14,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"atlas-api/internal/database"
 	"atlas-api/internal/middleware"
 	"atlas-api/internal/modules/catalog"
+	"atlas-api/internal/modules/checkout"
 	"atlas-api/internal/response"
 
 	"github.com/go-chi/chi/v5"
@@ -31,16 +33,26 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 )
 
 type Options struct {
-	PublicOrigin      string
-	CurrentKeyVersion int
-	Keys              map[int][]byte
-	BrowserMaxAge     time.Duration
+	CheckoutBrowserLimit int
+	CheckoutIPLimit      int
+	TrustedProxyCIDRs    []string
+	CheckoutRedis        *redis.Client
+	NotipayOrigin        string
+	NotipayTransport     http.RoundTripper
+	PublicOrigin         string
+	CurrentKeyVersion    int
+	Keys                 map[int][]byte
+	BrowserMaxAge        time.Duration
 }
 
 type Handler struct {
+	trustedProxies []netip.Prefix
+	checkouts      *checkout.Store
+	payments       *checkout.Processor
 	db             *pgxpool.Pool
 	origin         string
 	currentVersion int
@@ -69,7 +81,36 @@ func NewHandler(db *pgxpool.Pool, options Options) (*Handler, error) {
 	if options.BrowserMaxAge < time.Hour || options.BrowserMaxAge > 365*24*time.Hour {
 		return nil, errors.New("portal browser lifetime must be between one hour and one year")
 	}
-	return &Handler{db: db, origin: options.PublicOrigin, currentVersion: options.CurrentKeyVersion, keys: keys, browserMaxAge: options.BrowserMaxAge}, nil
+	h := &Handler{db: db, origin: options.PublicOrigin, currentVersion: options.CurrentKeyVersion, keys: keys, browserMaxAge: options.BrowserMaxAge}
+	if options.CheckoutBrowserLimit == 0 {
+		options.CheckoutBrowserLimit = 5
+	}
+	if options.CheckoutIPLimit == 0 {
+		options.CheckoutIPLimit = 20
+	}
+	if options.CheckoutBrowserLimit < 1 || options.CheckoutBrowserLimit > 1000 || options.CheckoutIPLimit < 1 || options.CheckoutIPLimit > 10000 {
+		return nil, errors.New("invalid checkout limits")
+	}
+	if len(options.TrustedProxyCIDRs) > 32 {
+		return nil, errors.New("too many trusted proxies")
+	}
+	for _, value := range options.TrustedProxyCIDRs {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil || prefix.Bits() == 0 {
+			return nil, errors.New("invalid trusted proxy CIDR")
+		}
+		h.trustedProxies = append(h.trustedProxies, prefix.Masked())
+	}
+	h.checkouts = checkout.NewReadOnlyStore(db)
+	if options.NotipayOrigin != "" {
+		provider, err := checkout.NewNotipay(options.NotipayOrigin, options.NotipayTransport)
+		if err != nil {
+			return nil, err
+		}
+		h.payments = checkout.NewProcessor(db, provider, h.paymentCredential)
+		h.checkouts = checkout.NewStore(db, checkout.NewLimiter(options.CheckoutRedis, options.CheckoutBrowserLimit, options.CheckoutIPLimit))
+	}
+	return h, nil
 }
 
 func (h *Handler) RegisterRoutes(r chi.Router, auth *middleware.AuthMiddleware) {
@@ -93,6 +134,9 @@ func (h *Handler) RegisterRoutes(r chi.Router, auth *middleware.AuthMiddleware) 
 			r.Get("/catalog", h.publicCatalog)
 			r.Get("/listings/{id}", h.publicListing)
 			r.With(h.Browser).Post("/quote", h.quote)
+			r.With(h.Browser).Post("/checkouts", h.createCheckout)
+			r.With(h.Browser).Get("/checkouts/active", h.activeCheckout)
+			r.With(h.Browser).Get("/checkouts/{checkoutID}", h.readCheckout)
 		})
 	})
 }
@@ -365,7 +409,9 @@ func (h *Handler) putConfig(w http.ResponseWriter, r *http.Request) {
 			fail(w, r, 503, "configuration_unavailable")
 			return
 		}
-		_, err = tx.Exec(r.Context(), `INSERT INTO `+database.TenantTable(tenant, "portal_payment_config")+` (id,merchant_code,integration_identity,api_key_encrypted,webhook_secret_encrypted,key_version) VALUES($1,$2,$3,$4,$5,$6)`, id, merchant, identity, apiEncrypted, webhookEncrypted, h.currentVersion)
+		// Stamp version order after acquiring the tenant lock, not at transaction
+		// start: a writer waiting for that lock may have started before its predecessor.
+		_, err = tx.Exec(r.Context(), `INSERT INTO `+database.TenantTable(tenant, "portal_payment_config")+` (id,merchant_code,integration_identity,api_key_encrypted,webhook_secret_encrypted,key_version,created_at) VALUES($1,$2,$3,$4,$5,$6,clock_timestamp())`, id, merchant, identity, apiEncrypted, webhookEncrypted, h.currentVersion)
 		if err != nil {
 			fail(w, r, 503, "configuration_unavailable")
 			return

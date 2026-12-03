@@ -163,6 +163,12 @@ func (s *Store) Quote(ctx context.Context, tenant string, id int64, promoCode st
 		return Quote{}, classify(err)
 	}
 	defer tx.Rollback(ctx)
+	return s.QuoteInTx(ctx, tx, tenant, id, promoCode)
+}
+
+// QuoteInTx recomputes the same sale terms inside the caller's authoritative
+// checkout transaction, after its tenant capacity lock. No reservation/effects.
+func (s *Store) QuoteInTx(ctx context.Context, tx pgx.Tx, tenant string, id int64, promoCode string) (Quote, error) {
 	enabled, err := salesEnabled(ctx, tx, tenant)
 	if err != nil {
 		return Quote{}, err

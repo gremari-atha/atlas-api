@@ -273,6 +273,7 @@ func (h *TransactionHandler) FindAllTransactions(w http.ResponseWriter, r *http.
 
 	q := r.URL.Query()
 	custFilter := q.Get("customer")
+	searchFilter := q.Get("search")
 	platFilter := q.Get("platform")
 	fromDate := q.Get("from_date")
 	toDate := q.Get("to_date")
@@ -280,6 +281,11 @@ func (h *TransactionHandler) FindAllTransactions(w http.ResponseWriter, r *http.
 	var conditions []string
 	var args []interface{}
 	argIdx := 1
+	if searchFilter != "" {
+		conditions = append(conditions, fmt.Sprintf("(customer ILIKE $%d OR id ILIKE $%d)", argIdx, argIdx))
+		args = append(args, "%"+searchFilter+"%")
+		argIdx++
+	}
 
 	if custFilter != "" {
 		conditions = append(conditions, fmt.Sprintf("customer ILIKE $%d", argIdx))

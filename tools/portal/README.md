@@ -70,3 +70,11 @@ The harness covers the API baseline and implemented portal checkpoints. Dashboar
 commands run separately from `atlas-dashboard` (`bun run test`, `bun run build`,
 `bun x --no-install tsc --noEmit`). HTTPS proxy and browser composition are added
 when their production components exist (CP10–12).
+
+CP10 builds the sibling `atlas-dashboard` with its installed dependencies into an
+owned temporary directory, using explicit synthetic HTTPS API URLs and Vite
+`portal-test` mode (no `.env`). Its authenticated Chromium scenario uses actual
+tenant routes and the disposable database, not mocked browser API responses.
+Install dashboard dependencies first. Optional `PORTAL_DASHBOARD_ARTIFACT_DIR`
+saves synthetic screenshots only; it must point to an owned evidence directory.
+The fixture has no actual credentials, provider payments or outgoing messages.

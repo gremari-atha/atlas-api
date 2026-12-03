@@ -42,6 +42,8 @@ type Account struct {
 	ProfileCount       int            `json:"profile_count,omitempty"`
 	MaxUser            int            `json:"max_user,omitempty"`
 	UserCount          int            `json:"user_count,omitempty"`
+	ReservedCount      int            `json:"reserved_count"`
+	PhysicalFreeCount  int            `json:"physical_free_count"`
 }
 
 type EmailInfo struct {
@@ -369,6 +371,8 @@ func (h *AccountHandler) FindAll(w http.ResponseWriter, r *http.Request) {
 			MaxDisallow    int
 			ActiveDisallow int
 			ProfileCount   int
+			Reserved       int
+			PhysicalFree   int
 		}
 		breakdownMap := make(map[int64]SlotBreakdown)
 		bRows, err := h.dbPool.Query(r.Context(), fmt.Sprintf(`
@@ -378,7 +382,9 @@ func (h *AccountHandler) FindAll(w http.ResponseWriter, r *http.Request) {
 				COALESCE(SUM(CASE WHEN ap.allow_generate = true THEN COALESCE(uc.active_count, 0) ELSE 0 END), 0)::int AS active_allow,
 				COALESCE(SUM(CASE WHEN ap.allow_generate = false THEN ap.max_user ELSE 0 END), 0)::int AS max_disallow,
 				COALESCE(SUM(CASE WHEN ap.allow_generate = false THEN COALESCE(uc.active_count, 0) ELSE 0 END), 0)::int AS active_disallow,
-				COUNT(ap.id)::int AS profile_count
+				COUNT(ap.id)::int AS profile_count,
+				COALESCE(SUM(COALESCE(held.n,0)),0)::int,
+				COALESCE(SUM(GREATEST(0,ap.max_user-COALESCE(uc.active_count,0)-COALESCE(held.n,0))),0)::int
 			FROM "%s".account_profile ap
 			LEFT JOIN (
 				SELECT account_profile_id, COUNT(*) as active_count
@@ -386,18 +392,29 @@ func (h *AccountHandler) FindAll(w http.ResponseWriter, r *http.Request) {
 				WHERE status = 'active'
 				GROUP BY account_profile_id
 			) uc ON uc.account_profile_id = ap.id
+			LEFT JOIN (SELECT profile_id,count(*) n FROM "%s".portal_reservation WHERE state='held' GROUP BY profile_id) held ON held.profile_id=ap.id
 			WHERE ap.account_id = ANY($1)
 			GROUP BY ap.account_id
-		`, tenantID, tenantID), accountIDs)
+		`, tenantID, tenantID, tenantID), accountIDs)
 		if err == nil {
 			defer bRows.Close()
 			for bRows.Next() {
 				var accID int64
 				var sb SlotBreakdown
-				if err := bRows.Scan(&accID, &sb.MaxAllow, &sb.ActiveAllow, &sb.MaxDisallow, &sb.ActiveDisallow, &sb.ProfileCount); err == nil {
+				if err := bRows.Scan(&accID, &sb.MaxAllow, &sb.ActiveAllow, &sb.MaxDisallow, &sb.ActiveDisallow, &sb.ProfileCount, &sb.Reserved, &sb.PhysicalFree); err == nil {
 					breakdownMap[accID] = sb
+				} else {
+					response.Error(w, 503, "account capacity unavailable", nil)
+					return
 				}
 			}
+			if bRows.Err() != nil {
+				response.Error(w, 503, "account capacity unavailable", nil)
+				return
+			}
+		} else {
+			response.Error(w, 503, "account capacity unavailable", nil)
+			return
 		}
 
 		for i := range accounts {
@@ -405,6 +422,8 @@ func (h *AccountHandler) FindAll(w http.ResponseWriter, r *http.Request) {
 				accounts[i].ProfileCount = sb.ProfileCount
 				accounts[i].MaxUser = sb.MaxAllow + sb.MaxDisallow
 				accounts[i].UserCount = sb.ActiveAllow + sb.ActiveDisallow
+				accounts[i].ReservedCount = sb.Reserved
+				accounts[i].PhysicalFreeCount = sb.PhysicalFree
 
 				// Refine Status
 				if accounts[i].Status != "disable" {
@@ -524,6 +543,8 @@ func (h *AccountHandler) FindOne(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.Profile[i].ProfileCapacity = capacity
+		a.ReservedCount += capacity.ReservedCount
+		a.PhysicalFreeCount += capacity.PhysicalFreeCount
 	}
 	a.Status = h.CalculateAccountStatus(a.Status, a.Profile)
 

@@ -145,17 +145,19 @@ func (s *Store) Prepare(ctx context.Context, scope Scope, input Input, key, ip s
 	}
 	providerKey := "atlas-portal:" + scope.PortalID.String() + ":" + intent.ID.String()
 	providerReference := "portal:" + scope.PortalID.String() + ":" + intent.ID.String()
+	orderID := "atlas-portal-" + strings.ReplaceAll(intent.ID.String(), "-", "")
 	request, err := json.Marshal(struct {
+		OrderID   string `json:"order_id"`
 		Merchant  string `json:"merchant_code"`
 		Amount    int64  `json:"amount"`
 		Mode      string `json:"mode"`
 		Reference string `json:"reference_id"`
-	}{merchant, quote.Principal, "qris_payload", providerReference})
+	}{orderID, merchant, quote.Principal, "qris_payload", providerReference})
 	if err != nil {
 		return Intent{}, false, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO `+database.TenantTable(scope.Tenant, "portal_checkout")+` (id,portal_id,browser_id,client_intent_key,intent_hash,support_reference,ap_id,listing_id,product_variant_id,customer_name,snapshot,quote_hash,payment_config_id,notipay_scope_id,notipay_reference,notipay_idempotency_key,notipay_request,principal,payment_state,next_action_at,purge_after)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'creating',NOW(),NOW()+INTERVAL '1 year')`, intent.ID, scope.PortalID, scope.BrowserID, key, hash[:], intent.SupportReference, ap, input.ListingID, quote.VariantID, input.CustomerName, snapshot, quoteBytes, paymentConfig, integration, providerReference, providerKey, request, quote.Principal)
+	_, err = tx.Exec(ctx, `INSERT INTO `+database.TenantTable(scope.Tenant, "portal_checkout")+` (id,portal_id,browser_id,client_intent_key,intent_hash,support_reference,ap_id,listing_id,product_variant_id,customer_name,snapshot,quote_hash,payment_config_id,notipay_scope_id,notipay_reference,notipay_idempotency_key,notipay_request,principal,notipay_order_id,payment_state,next_action_at,purge_after)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,'creating',NOW(),NOW()+INTERVAL '1 year')`, intent.ID, scope.PortalID, scope.BrowserID, key, hash[:], intent.SupportReference, ap, input.ListingID, quote.VariantID, input.CustomerName, snapshot, quoteBytes, paymentConfig, integration, providerReference, providerKey, request, quote.Principal, orderID)
 	if err != nil {
 		return Intent{}, false, err
 	}

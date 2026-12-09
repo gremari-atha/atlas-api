@@ -1,0 +1,55 @@
+package tests
+
+// Runs only in an isolated source copy. Existing Notipay fixture provisions its
+// own disposable Postgres and synthetic provider; no live account or webhook.
+import (
+ "atlas-notipay/internal/provider"
+ "context"
+ "encoding/json"
+ "io"
+ "net/http"
+ "net/http/httptest"
+ "os"
+ "path/filepath"
+ "strings"
+ "testing"
+ "time"
+)
+
+func TestAtlasPortalExportContract(t *testing.T) {
+ dir:=os.Getenv("ATLAS_CONTRACT_DIR")
+ if dir==""{t.Fatal("owned artifact directory required")}
+ raw,err:=os.ReadFile(filepath.Join(dir,"intent.json"));if err!=nil{t.Fatal(err)}
+ var input struct{Order string `json:"order_id"`}
+ if json.Unmarshal(raw,&input)!=nil||input.Order==""{t.Fatal("missing Atlas order")}
+ f:=newIdentityFixture(t)
+ c:=verifiedOwner(t,f,"portal-contract@example.test")
+ merchant:=merchantInput();merchant["code"]="fixture"
+ c.call("POST","/api/v1/onboarding",jsonInput(merchant),201)
+ secret:=c.call("POST",apiKeysPath,`{"name":"Synthetic contract"}`,201)["data"].(map[string]any)["secret"].(string)
+ wire:=func(name,method,path,key,body string,want int)map[string]any{
+  t.Helper()
+  r,_:=http.NewRequest(method,c.base+path,strings.NewReader(body))
+  r.Header.Set("Authorization","Bearer "+secret);r.Header.Set("Content-Type","application/json");r.Header.Set("Idempotency-Key",key)
+  res,err:=c.http.Do(r);if err!=nil{t.Fatal(err)};defer res.Body.Close()
+  encoded,err:=io.ReadAll(res.Body);if err!=nil||res.StatusCode!=want{t.Fatalf("actual producer %s status%d want%d",name,res.StatusCode,want)}
+  if err:=os.WriteFile(filepath.Join(dir,name+".json"),encoded,0600);err!=nil{t.Fatal(err)}
+  var data map[string]any;if json.Unmarshal(encoded,&data)!=nil{t.Fatal("invalid producer body")};return data
+ }
+ created:=wire("created","POST","/api/v1/transactions","portal-intent",string(raw),201)
+ id:=created["transaction_id"].(string)
+ wire("retry","POST","/api/v1/transactions","portal-intent",string(raw),200)
+ wire("order","GET","/api/v1/orders/"+input.Order+"/status","","",200)
+ wire("conflict","POST","/api/v1/transactions","other-intent",string(raw),409)
+ internal:=c.call("GET","/api/v1/dashboard/transactions/"+id,"",200)["data"].(map[string]any)
+ connection:=internal["connection"].(map[string]any)["id"].(string)
+ server:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){json.NewEncoder(w).Encode(provider.Page{Complete:true,Records:[]provider.Record{evidenceRecord(internal,connection,"synthetic-portal-evidence")}})}));defer server.Close()
+ f.clock.Add(int64(10*time.Second))
+ if err:=settlementWorker(t,f,server.URL).Poll(context.Background());err!=nil{t.Fatal(err)}
+ wire("settled","GET","/api/v1/transactions/"+id,"","",200)
+ for version,name:=range map[int]string{1:"pending-event",2:"success-event"}{
+  var event []byte
+  if err:=f.pool.QueryRow(context.Background(),`SELECT body FROM payment_events WHERE payment_id=$1 AND status_version=$2`,id,version).Scan(&event);err!=nil{t.Fatal(err)}
+  if err:=os.WriteFile(filepath.Join(dir,name+".json"),event,0600);err!=nil{t.Fatal(err)}
+ }
+}

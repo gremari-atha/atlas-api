@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"atlas-api/internal/modules/checkout"
+	"atlas-api/internal/testnotipay"
 	"github.com/google/uuid"
 )
 
@@ -214,7 +214,7 @@ ready:
 		t.Fatal(err)
 	}
 	eventID := uuid.New().String()
-	event, _ := json.Marshal(checkout.Event{ID: eventID, Type: "payment.success", ContractVersion: 1, OccurredAt: time.Now().UTC(), Payment: payment})
+	event, _ := json.Marshal(testnotipay.Event(eventID, "payment.success", time.Now().UTC(), payment))
 	sendEvent := func() {
 		t.Helper()
 		stamp := fmt.Sprint(time.Now().Unix())

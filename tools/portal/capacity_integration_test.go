@@ -84,8 +84,8 @@ func TestCapacityAdminCannotInvalidateHeldProfileOrAncestors(t *testing.T) {
 func capacityCheckout(t *testing.T, f *catalogFixture) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
-	_, err := f.pool.Exec(context.Background(), `INSERT INTO portal_http.portal_checkout(id,portal_id,browser_id,client_intent_key,intent_hash,support_reference,ap_id,listing_id,product_variant_id,customer_name,snapshot,quote_hash,payment_config_id,notipay_scope_id,notipay_reference,notipay_idempotency_key,notipay_request,principal,payment_state,purge_after)
-		SELECT $1::uuid,portal_id,$1::uuid,($1::uuid)::text,'x',($1::uuid)::text,$2,1,1,'Synthetic','{}','x',current_payment_config_id,$1::uuid,($1::uuid)::text,($1::uuid)::text,'{}',7000,'creating',NOW()+INTERVAL '1 year' FROM portal_http.portal_config`, id, "AP"+base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(id[:]))
+	_, err := f.pool.Exec(context.Background(), `INSERT INTO portal_http.portal_checkout(id,portal_id,browser_id,client_intent_key,intent_hash,support_reference,ap_id,listing_id,product_variant_id,customer_name,snapshot,quote_hash,payment_config_id,notipay_scope_id,notipay_reference,notipay_idempotency_key,notipay_request,principal,payment_state,purge_after,notipay_order_id)
+		SELECT $1::uuid,portal_id,$1::uuid,($1::uuid)::text,'x',($1::uuid)::text,$2,1,1,'Synthetic','{}','x',current_payment_config_id,$1::uuid,($1::uuid)::text,($1::uuid)::text,jsonb_build_object('order_id',$3::text),7000,'creating',NOW()+INTERVAL '1 year',$3 FROM portal_http.portal_config`, id, "AP"+base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(id[:]), "atlas-portal-"+strings.ReplaceAll(id.String(), "-", ""))
 	if err != nil {
 		t.Fatal(err)
 	}

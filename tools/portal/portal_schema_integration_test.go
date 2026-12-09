@@ -104,7 +104,7 @@ func TestPortalSchemaUpgradePreservesShopee(t *testing.T) {
 	if _, err := pool.Exec(ctx, `DELETE FROM portal_upgrade.platform_product_portal;DELETE FROM portal_upgrade.platform_product WHERE platform='portal'`); err != nil {
 		t.Fatal(err)
 	}
-	for _, migration := range []string{"000018_portal_retention.down", "000017_media_ready_references.down", "000016_portal.down", "000016_portal.up", "000017_media_ready_references.up", "000018_portal_retention.up"} {
+	for _, migration := range []string{"000019_portal_notipay_v2.down", "000018_portal_retention.down", "000017_media_ready_references.down", "000016_portal.down", "000016_portal.up", "000017_media_ready_references.up", "000018_portal_retention.up", "000019_portal_notipay_v2.up"} {
 		data, err := os.ReadFile(filepath.Join(root, "migrations", "tenant", migration+".sql"))
 		if err != nil {
 			t.Fatal(err)

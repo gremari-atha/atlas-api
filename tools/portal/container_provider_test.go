@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"atlas-api/internal/modules/checkout"
+	"atlas-api/internal/testnotipay"
 )
 
 type containerProvider struct {
@@ -72,11 +73,12 @@ func newContainerProvider(t *testing.T, gateway, dir string) (string, string, *c
 		w.Header().Set("Content-Type", "application/json")
 		if r.Header.Get("Authorization") != "Bearer synthetic" {
 			w.WriteHeader(401)
-			json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "unauthenticated"}})
+			json.NewEncoder(w).Encode(map[string]any{"status_code": "401", "atlas": map[string]string{"error_code": "unauthenticated"}})
 			return
 		}
 		if r.Method == "POST" && r.URL.Path == "/api/v1/transactions" {
 			var request struct {
+				Order     string `json:"order_id"`
 				Reference string `json:"reference_id"`
 				Amount    int64  `json:"amount"`
 				Mode      string `json:"mode"`
@@ -94,13 +96,13 @@ func newContainerProvider(t *testing.T, gateway, dir string) (string, string, *c
 			provider.key = r.Header.Get("Idempotency-Key")
 			if provider.payment.ID == "" {
 				created := time.Now().UTC()
-				provider.payment = checkout.Payment{ID: "synthetic-container-payment", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic container merchant", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "SYNTHETIC-CONTAINER-NOT-PAYABLE", Status: "pending", StatusVersion: 1, CreatedAt: created, ExpiresAt: created.Add(2 * time.Minute), CheckingEndsAt: created.Add(3 * time.Minute)}
+				provider.payment = checkout.Payment{OrderID: request.Order, ID: "synthetic-container-payment", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic container merchant", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "SYNTHETIC-CONTAINER-NOT-PAYABLE", Status: "pending", StatusVersion: 1, CreatedAt: created, ExpiresAt: created.Add(2 * time.Minute), CheckingEndsAt: created.Add(3 * time.Minute)}
 			}
 		} else if r.Method != "GET" || !strings.HasSuffix(r.URL.Path, "/synthetic-container-payment") {
 			w.WriteHeader(404)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]any{"data": provider.payment})
+		json.NewEncoder(w).Encode(testnotipay.Representation(provider.payment))
 	}))
 	server.Listener.Close()
 	server.Listener, err = net.Listen("tcp", net.JoinHostPort(gateway, "0"))

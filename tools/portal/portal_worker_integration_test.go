@@ -158,7 +158,7 @@ func TestPortalDueBusyTenantCannotStarveAnotherPaidTenant(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(503)
-		w.Write([]byte(`{"error":{"code":"database_unavailable"}}`))
+		w.Write([]byte(`{"status_code":"503","atlas":{"error_code":"database_unavailable"}}`))
 	}))
 	defer server.Close()
 	h, err := portal.NewHandler(f.pool, portal.Options{PublicOrigin: "https://portal.example.test", CurrentKeyVersion: 1, Keys: map[int][]byte{1: bytes.Repeat([]byte{42}, 32)}, NotipayOrigin: server.URL, NotipayTransport: server.Client().Transport})

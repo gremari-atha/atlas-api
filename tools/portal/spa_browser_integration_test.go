@@ -19,6 +19,7 @@ import (
 	"atlas-api/internal/modules/checkout"
 	"atlas-api/internal/modules/portal"
 	"atlas-api/internal/modules/transaction"
+	"atlas-api/internal/testnotipay"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -256,9 +257,9 @@ func TestPortalSPABootstrapRealBrowser(t *testing.T) {
 			t.Error("SPA didn't apply literal SAVE15 principal")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		payment := checkout.Payment{ID: "synthetic-spa-payment", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic merchant", Mode: "qris_payload", Reference: body.Reference, Amount: body.Amount, UniqueCode: 37, Total: body.Amount + 37, QRISPayload: "SYNTHETIC-SPA-QR-NOT-PAYABLE", Status: "pending", StatusVersion: 1, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), CheckingEndsAt: time.Now().UTC().Add(2 * time.Minute)}
+		payment := checkout.Payment{OrderID: testnotipay.Order(body.Reference), ID: "synthetic-spa-payment", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic merchant", Mode: "qris_payload", Reference: body.Reference, Amount: body.Amount, UniqueCode: 37, Total: body.Amount + 37, QRISPayload: "SYNTHETIC-SPA-QR-NOT-PAYABLE", Status: "pending", StatusVersion: 1, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), CheckingEndsAt: time.Now().UTC().Add(2 * time.Minute)}
 		providerPayment.Store(&payment)
-		json.NewEncoder(w).Encode(map[string]any{"data": payment})
+		json.NewEncoder(w).Encode(testnotipay.Representation(payment))
 	}))
 	defer provider.Close()
 	dist := t.TempDir()
@@ -360,7 +361,7 @@ func TestPortalSPABootstrapRealBrowser(t *testing.T) {
 	payment.Status = "success"
 	payment.StatusVersion = 2
 	eventID := uuid.New().String()
-	event, _ := json.Marshal(map[string]any{"id": eventID, "type": "payment.success", "contract_version": 1, "occurred_at": time.Now().UTC(), "payment": payment})
+	event, _ := json.Marshal(testnotipay.Event(eventID, "payment.success", time.Now().UTC(), payment))
 	signedNotipayRequest(t, f, portalID, event, eventID, "synthetic", 204)
 	if err := checkout.NewFulfiller(f.pool, nil).Process(ctx, "portal_http", checkoutID); err != nil {
 		t.Fatal(err)

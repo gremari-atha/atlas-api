@@ -18,6 +18,7 @@ import (
 
 	"atlas-api/internal/modules/checkout"
 	"atlas-api/internal/modules/transaction"
+	"atlas-api/internal/testnotipay"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -51,9 +52,9 @@ func TestWebhookSuccessBeforeCreateResponseIsDurableAndMonotonic(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	payment := checkout.Payment{ID: "synthetic-early-event", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic merchant", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "synthetic-qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: "synthetic-early-event", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic merchant", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "synthetic-qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
 	eventID := uuid.New().String()
-	body, err := json.Marshal(map[string]any{"id": eventID, "type": "payment.success", "contract_version": 1, "occurred_at": now.Add(-24 * time.Hour), "payment": payment})
+	body, err := json.Marshal(testnotipay.Event(eventID, "payment.success", now.Add(-24*time.Hour), payment))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +67,7 @@ func TestWebhookSuccessBeforeCreateResponseIsDurableAndMonotonic(t *testing.T) {
 	payment.Status = "pending"
 	payment.StatusVersion = 1
 	olderID := uuid.New().String()
-	older, _ := json.Marshal(map[string]any{"id": olderID, "type": "payment.pending", "contract_version": 1, "occurred_at": now.Add(-48 * time.Hour), "payment": payment})
+	older, _ := json.Marshal(testnotipay.Event(olderID, "payment.pending", now.Add(-48*time.Hour), payment))
 	signedNotipayRequest(t, f, scope.PortalID, older, olderID, "synthetic", 204)
 	view, err = store.Read(ctx, scope, intent.ID)
 	if err != nil || view.PaymentState != "succeeded" {
@@ -94,7 +95,7 @@ func TestWebhookInFlightCreateCannotUndoReadyOrRetryAtlasEffect(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Now().UTC().Truncate(time.Microsecond)
-			payment := checkout.Payment{ID: "synthetic-inflight", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+			payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: "synthetic-inflight", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
 			started, release := make(chan struct{}), make(chan struct{})
 			var once sync.Once
 			unblock := func() { once.Do(func() { close(release) }) }
@@ -107,7 +108,7 @@ func TestWebhookInFlightCreateCannotUndoReadyOrRetryAtlasEffect(t *testing.T) {
 				case "rejection":
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(401)
-					io.WriteString(w, `{"error":{"code":"unauthenticated"}}`)
+					io.WriteString(w, `{"status_code":"401","atlas":{"error_code":"unauthenticated"}}`)
 				case "transport_failure":
 					conn, _, err := w.(http.Hijacker).Hijack()
 					if err == nil {
@@ -118,7 +119,7 @@ func TestWebhookInFlightCreateCannotUndoReadyOrRetryAtlasEffect(t *testing.T) {
 					older.Status = "pending"
 					older.StatusVersion = 1
 					w.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(w).Encode(map[string]any{"data": older})
+					_ = json.NewEncoder(w).Encode(testnotipay.Representation(older))
 				}
 			}))
 			defer server.Close()
@@ -136,7 +137,7 @@ func TestWebhookInFlightCreateCannotUndoReadyOrRetryAtlasEffect(t *testing.T) {
 				t.Fatal("provider create never started")
 			}
 			eventID := uuid.New().String()
-			raw, _ := json.Marshal(map[string]any{"id": eventID, "type": "payment.success", "contract_version": 1, "occurred_at": now, "payment": payment})
+			raw, _ := json.Marshal(testnotipay.Event(eventID, "payment.success", now, payment))
 			signedNotipayRequest(t, f, scope.PortalID, raw, eventID, "synthetic", 204)
 			var calls atomic.Int32
 			fulfiller := checkout.NewFulfiller(f.pool, func(ctx context.Context, tx pgx.Tx, tenant string, input transaction.PortalCreate) (transaction.CreateResult, error) {
@@ -181,8 +182,8 @@ func TestWebhookRejectsInvalidSignatureAndContractBeforeFinancialEffects(t *test
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	payment := checkout.Payment{ID: "synthetic-invalid", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
-	base := map[string]any{"id": "synthetic-event", "type": "payment.pending", "contract_version": 1, "occurred_at": now, "payment": payment}
+	payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: "synthetic-invalid", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	base := testnotipay.Event("synthetic-event", "payment.pending", now, payment)
 	raw, _ := json.Marshal(base)
 	request := func(raw []byte, timestamp, secret, headerID string, mutate func(*http.Request), want int) {
 		t.Helper()
@@ -218,13 +219,13 @@ func TestWebhookRejectsInvalidSignatureAndContractBeforeFinancialEffects(t *test
 		json.Unmarshal(raw, &data)
 		switch field {
 		case "contract_version":
-			data[field] = 2
+			data[field] = 1
 		case "type":
 			data[field] = "payment.success"
 		case "unique_code":
-			p := data["payment"].(map[string]any)
+			p := data["atlas"].(map[string]any)
 			delete(p, "unique_code")
-			p["total"] = 7000
+			data["gross_amount"] = "7000.00"
 		}
 		invalid, _ := json.Marshal(data)
 		request(invalid, stamp, "synthetic", "synthetic-event", nil, 400)
@@ -251,9 +252,9 @@ func TestWebhookRetiredIntegrationUsesItsOwnRotatedSecret(t *testing.T) {
 	f.tenantRequest("PUT", `{"revision":2,"slug":"capacity-shop","sales_enabled":false,"webhook_secret":"synthetic-rotated-webhook"}`, 200)
 	f.tenantRequest("PUT", `{"revision":3,"slug":"capacity-shop","sales_enabled":false,"api_key":"synthetic-other-api","webhook_secret":"synthetic-other-webhook","merchant_code":"other-merchant","new_integration":true}`, 200)
 	now := time.Now().UTC()
-	payment := checkout.Payment{ID: "synthetic-retired", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: "synthetic-retired", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
 	eventID := uuid.New().String()
-	raw, _ := json.Marshal(map[string]any{"id": eventID, "type": "payment.success", "contract_version": 1, "occurred_at": now, "payment": payment})
+	raw, _ := json.Marshal(testnotipay.Event(eventID, "payment.success", now, payment))
 	// A valid signature from the new account must not authorize an old purchase.
 	signedNotipayRequest(t, f, scope.PortalID, raw, eventID, "synthetic-other-webhook", 204)
 	view, err := store.Read(ctx, scope, intent.ID)
@@ -277,9 +278,9 @@ func TestWebhookStorageFailureCannotAcknowledgeUncommittedPayment(t *testing.T) 
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	payment := checkout.Payment{ID: "synthetic-storage", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: "synthetic-storage", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
 	eventID := uuid.New().String()
-	raw, _ := json.Marshal(map[string]any{"id": eventID, "type": "payment.success", "contract_version": 1, "occurred_at": now, "payment": payment})
+	raw, _ := json.Marshal(testnotipay.Event(eventID, "payment.success", now, payment))
 	if _, err := f.pool.Exec(ctx, `CREATE FUNCTION portal_http.synthetic_event_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic event storage failure'; END; $$;
 		CREATE TRIGGER synthetic_event_failure BEFORE INSERT ON portal_http.portal_webhook_event FOR EACH ROW EXECUTE FUNCTION portal_http.synthetic_event_failure()`); err != nil {
 		t.Fatal(err)
@@ -309,10 +310,12 @@ func TestWebhookMismatchesUnknownAndPurgedDoNotCreateFinancialEffects(t *testing
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	base := checkout.Payment{ID: "synthetic-mismatch", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
-	for _, field := range []string{"merchant", "reference", "amount"} {
+	base := checkout.Payment{OrderID: testnotipay.Order(reference), ID: "synthetic-mismatch", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	for _, field := range []string{"merchant", "reference", "amount", "order"} {
 		payment := base
 		switch field {
+		case "order":
+			payment.OrderID = "foreign-order"
 		case "merchant":
 			payment.MerchantCode = "foreign-merchant"
 		case "reference":
@@ -322,7 +325,7 @@ func TestWebhookMismatchesUnknownAndPurgedDoNotCreateFinancialEffects(t *testing
 			payment.Total = 8037
 		}
 		id := uuid.New().String()
-		raw, _ := json.Marshal(map[string]any{"id": id, "type": "payment.success", "contract_version": 1, "occurred_at": now, "payment": payment})
+		raw, _ := json.Marshal(testnotipay.Event(id, "payment.success", now, payment))
 		signedNotipayRequest(t, f, scope.PortalID, raw, id, "synthetic", 204)
 		view, err := store.Read(ctx, scope, intent.ID)
 		if err != nil || view.PaymentState != "creating" || view.Total != nil {
@@ -331,12 +334,10 @@ func TestWebhookMismatchesUnknownAndPurgedDoNotCreateFinancialEffects(t *testing
 	}
 	// Private metadata may be present in provider JSON, but is not part of the
 	// normalized inbox, nor echoed back to the buyer status projection.
-	encoded, _ := json.Marshal(base)
-	var withMetadata map[string]any
-	json.Unmarshal(encoded, &withMetadata)
-	withMetadata["metadata"] = map[string]any{"private": "SYNTHETIC_PRIVATE_METADATA_CANARY"}
 	id := uuid.New().String()
-	raw, _ := json.Marshal(map[string]any{"id": id, "type": "payment.success", "contract_version": 1, "occurred_at": now, "payment": withMetadata})
+	withMetadata := testnotipay.Event(id, "payment.success", now, base)
+	withMetadata["atlas"].(map[string]any)["metadata"] = map[string]any{"private": "SYNTHETIC_PRIVATE_METADATA_CANARY"}
+	raw, _ := json.Marshal(withMetadata)
 	signedNotipayRequest(t, f, scope.PortalID, raw, id, "synthetic", 204)
 	var private bool
 	if err := f.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM portal_http.portal_webhook_event WHERE normalized_payload::text LIKE '%SYNTHETIC_PRIVATE_METADATA_CANARY%')`).Scan(&private); err != nil || private {
@@ -346,7 +347,7 @@ func TestWebhookMismatchesUnknownAndPurgedDoNotCreateFinancialEffects(t *testing
 	changed.ID = "foreign-payment"
 	changed.StatusVersion = 3
 	changedID := uuid.New().String()
-	changedRaw, _ := json.Marshal(map[string]any{"id": changedID, "type": "payment.success", "contract_version": 1, "occurred_at": now, "payment": changed})
+	changedRaw, _ := json.Marshal(testnotipay.Event(changedID, "payment.success", now, changed))
 	signedNotipayRequest(t, f, scope.PortalID, changedRaw, changedID, "synthetic", 204)
 	var bound string
 	if err := f.pool.QueryRow(ctx, `SELECT notipay_id FROM portal_http.portal_checkout WHERE id=$1`, intent.ID).Scan(&bound); err != nil || bound != "synthetic-mismatch" {

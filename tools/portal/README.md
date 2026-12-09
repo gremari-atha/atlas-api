@@ -66,6 +66,18 @@ The fixture contract is based on
 sibling `atlas-notipay/docs/{payment-api.md,webhooks.md,openapi.yaml}`, not a proof
 of live provider payments. No fake test endpoint is added to the production API.
 
+The current Notipay contract is **flat v2 only**, not the former `{data:Payment}`
+or nested webhook1. A saved order ID is required before I/O; raw webhook HMAC still
+uses `v1=`. Conflicts fence create and recover by exact order; normal private reads
+are10s and durable error backoff is10/20/40/80/160/cap300s. Browser polling is local.
+Independent literal TLS tests supplement fixture mappers. The actual producer
+contract test copies only Notipay build/test sources into `/tmp/opencode`, invokes
+its existing owned Postgres/synthetic settlement harness, and consumes actual HTTP
+and stored v2 event bytes in Atlas. It never modifies the sibling working tree or
+weakens production webhook SSRF checks. Local Docker access and sibling Notipay
+sources are therefore required. `PORTAL_TEST_ARTIFACT_DIR` can retain synthetic
+producer bytes and source hashes. No live credentials/payment endpoints are used.
+
 The harness covers the API baseline and implemented portal checkpoints. Dashboard test/build/typecheck
 commands run separately from `atlas-dashboard` (`bun run test`, `bun run build`,
 `bun x --no-install tsc --noEmit`). HTTPS proxy and browser composition are added

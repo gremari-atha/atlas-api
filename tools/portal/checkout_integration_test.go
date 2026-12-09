@@ -23,6 +23,7 @@ import (
 	"atlas-api/internal/modules/catalog"
 	"atlas-api/internal/modules/checkout"
 	"atlas-api/internal/modules/portal"
+	"atlas-api/internal/testnotipay"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -187,7 +188,7 @@ func TestCheckoutLostProviderResponseKeepsHoldAndRetriesSavedIntent(t *testing.T
 		}
 		json.Unmarshal(raw, &saved)
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"data": checkout.Payment{ID: "synthetic-paid", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic", Mode: "qris_payload", Reference: saved.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "synthetic-qris", Status: "pending", StatusVersion: 1, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), CheckingEndsAt: time.Now().UTC().Add(2 * time.Minute)}})
+		json.NewEncoder(w).Encode(testnotipay.Representation(checkout.Payment{OrderID: testnotipay.Order(saved.Reference), ID: "synthetic-paid", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic", Mode: "qris_payload", Reference: saved.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "synthetic-qris", Status: "pending", StatusVersion: 1, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), CheckingEndsAt: time.Now().UTC().Add(2 * time.Minute)}))
 	}))
 	defer server.Close()
 	provider, err := checkout.NewNotipay(server.URL, server.Client().Transport)
@@ -232,7 +233,7 @@ func TestCheckoutBrowserHTTPPaymentOwnershipAndDeadlineProjection(t *testing.T) 
 			t.Error("checkout didn't use secret/principal snapshot")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"data": checkout.Payment{ID: "synthetic-http-payment", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic merchant", Mode: "qris_payload", Reference: input.Reference, Amount: 5900, UniqueCode: 37, Total: 5937, QRISPayload: "synthetic-http-qr", Status: "pending", StatusVersion: 1, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), CheckingEndsAt: time.Now().UTC().Add(2 * time.Minute)}})
+		json.NewEncoder(w).Encode(testnotipay.Representation(checkout.Payment{OrderID: testnotipay.Order(input.Reference), ID: "synthetic-http-payment", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic merchant", Mode: "qris_payload", Reference: input.Reference, Amount: 5900, UniqueCode: 37, Total: 5937, QRISPayload: "synthetic-http-qr", Status: "pending", StatusVersion: 1, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), CheckingEndsAt: time.Now().UTC().Add(2 * time.Minute)}))
 	}))
 	defer server.Close()
 	handler, err := portal.NewHandler(f.pool, portal.Options{PublicOrigin: "https://portal.example.test", CurrentKeyVersion: 1, Keys: map[int][]byte{1: bytes.Repeat([]byte{42}, 32)}, CheckoutRedis: client, NotipayOrigin: server.URL, NotipayTransport: server.Client().Transport})
@@ -467,16 +468,16 @@ func TestCheckoutLateReadFailureCannotDelayConfirmedSuccess(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(503)
-			w.Write([]byte(`{"error":{"code":"database_unavailable"}}`))
+			w.Write([]byte(`{"status_code":"503","atlas":{"error_code":"database_unavailable"}}`))
 			return
 		}
 		var request struct {
 			Reference string `json:"reference_id"`
 		}
 		json.NewDecoder(r.Body).Decode(&request)
-		payment = checkout.Payment{ID: "synthetic-race", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+		payment = checkout.Payment{OrderID: testnotipay.Order(request.Reference), ID: "synthetic-race", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"data": payment})
+		json.NewEncoder(w).Encode(testnotipay.Representation(payment))
 	}))
 	defer server.Close()
 	provider, err := checkout.NewNotipay(server.URL, server.Client().Transport)
@@ -595,11 +596,11 @@ func TestCheckoutProviderRejectionOnlyReleasesProvenFirstAttempt(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				if firstUnknown && calls == 1 {
 					w.WriteHeader(503)
-					w.Write([]byte(`{"error":{"code":"database_unavailable"}}`))
+					w.Write([]byte(`{"status_code":"503","atlas":{"error_code":"database_unavailable"}}`))
 					return
 				}
 				w.WriteHeader(409)
-				w.Write([]byte(`{"error":{"code":"insufficient_credit"}}`))
+				w.Write([]byte(`{"status_code":"409","atlas":{"error_code":"insufficient_credit"}}`))
 			}))
 			defer server.Close()
 			provider, err := checkout.NewNotipay(server.URL, server.Client().Transport)
@@ -699,13 +700,13 @@ func TestCheckoutPaymentSnapshotAndMonotonicStatus(t *testing.T) {
 	if err := f.pool.QueryRow(ctx, `SELECT notipay_reference FROM portal_http.portal_checkout WHERE id=$1`, intent.ID).Scan(&reference); err != nil {
 		t.Fatal(err)
 	}
-	payment := checkout.Payment{ID: "synthetic-status", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "original-qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: "synthetic-status", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "original-qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
 	replies := make(chan checkout.Payment, 1)
 	calls := 0
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"data": <-replies})
+		json.NewEncoder(w).Encode(testnotipay.Representation(<-replies))
 	}))
 	defer server.Close()
 	provider, err := checkout.NewNotipay(server.URL, server.Client().Transport)
@@ -783,13 +784,13 @@ func TestCheckoutAPIKeyRotationRetainsSavedMerchantAndIntent(t *testing.T) {
 		if calls == 1 {
 			firstBody, firstKey = string(raw), r.Header.Get("Idempotency-Key")
 			w.WriteHeader(503)
-			w.Write([]byte(`{"error":{"code":"database_unavailable"}}`))
+			w.Write([]byte(`{"status_code":"503","atlas":{"error_code":"database_unavailable"}}`))
 			return
 		}
 		if r.Header.Get("Authorization") != "Bearer synthetic-rotated" {
 			t.Error("active payment did not follow same-integration API rotation")
 			w.WriteHeader(401)
-			w.Write([]byte(`{"error":{"code":"unauthenticated"}}`))
+			w.Write([]byte(`{"status_code":"401","atlas":{"error_code":"unauthenticated"}}`))
 			return
 		}
 		if firstBody != string(raw) || firstKey != r.Header.Get("Idempotency-Key") {
@@ -800,7 +801,7 @@ func TestCheckoutAPIKeyRotationRetainsSavedMerchantAndIntent(t *testing.T) {
 		}
 		json.Unmarshal(raw, &saved)
 		now := time.Now().UTC()
-		json.NewEncoder(w).Encode(map[string]any{"data": checkout.Payment{ID: "synthetic-rotation", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: saved.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}})
+		json.NewEncoder(w).Encode(testnotipay.Representation(checkout.Payment{OrderID: testnotipay.Order(saved.Reference), ID: "synthetic-rotation", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: saved.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}))
 	}))
 	defer server.Close()
 	h, err := portal.NewHandler(f.pool, portal.Options{PublicOrigin: "https://portal.example.test", CurrentKeyVersion: 1, Keys: map[int][]byte{1: bytes.Repeat([]byte{42}, 32)}, CheckoutRedis: client, NotipayOrigin: server.URL, NotipayTransport: server.Client().Transport})
@@ -908,7 +909,7 @@ func TestCheckoutTimeoutBeforeOrAfterProviderCommitRecoversOnePayment(t *testing
 				}
 				json.Unmarshal(raw, &request)
 				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]any{"data": checkout.Payment{ID: "synthetic-timeout", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}})
+				json.NewEncoder(w).Encode(testnotipay.Representation(checkout.Payment{OrderID: testnotipay.Order(request.Reference), ID: "synthetic-timeout", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}))
 			}))
 			defer server.Close()
 			defer unblock()
@@ -1008,7 +1009,7 @@ func TestCheckoutConfirmedExpiredReleasesReservationOnce(t *testing.T) {
 		}
 		json.NewDecoder(r.Body).Decode(&request)
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"data": checkout.Payment{ID: "synthetic-expired", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "expired-qr", Status: "expired", StatusVersion: 3, CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(-2 * time.Minute), CheckingEndsAt: now.Add(-time.Minute)}})
+		json.NewEncoder(w).Encode(testnotipay.Representation(checkout.Payment{OrderID: testnotipay.Order(request.Reference), ID: "synthetic-expired", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "expired-qr", Status: "expired", StatusVersion: 3, CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(-2 * time.Minute), CheckingEndsAt: now.Add(-time.Minute)}))
 	}))
 	defer server.Close()
 	provider, err := checkout.NewNotipay(server.URL, server.Client().Transport)

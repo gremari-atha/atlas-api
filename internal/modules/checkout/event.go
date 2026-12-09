@@ -22,8 +22,33 @@ type Event struct {
 
 var ErrEventScopeMismatch = errors.New("event_scope_mismatch")
 
+// UnmarshalJSON accepts the signed flat v2 body only. The nested Payment field
+// is an internal normalized representation and is never a wire fallback.
+func (e *Event) UnmarshalJSON(raw []byte) error {
+	*e = Event{}
+	var header struct {
+		ID              string    `json:"id"`
+		Type            string    `json:"type"`
+		ContractVersion int       `json:"contract_version"`
+		OccurredAt      time.Time `json:"occurred_at"`
+	}
+	if json.Unmarshal(raw, &header) != nil || header.ContractVersion != 2 {
+		return errors.New("invalid event")
+	}
+	p, err := decodeRepresentation(raw)
+	if err != nil {
+		return err
+	}
+	value := Event{ID: header.ID, Type: header.Type, ContractVersion: header.ContractVersion, OccurredAt: header.OccurredAt, Payment: p}
+	if !value.Valid() {
+		return errors.New("invalid event")
+	}
+	*e = value
+	return nil
+}
+
 func (e Event) Valid() bool {
-	return len(e.ID) > 0 && len(e.ID) <= 128 && e.ContractVersion == 1 && !e.OccurredAt.IsZero() && e.Type == "payment."+e.Payment.Status && validPayment(e.Payment)
+	return len(e.ID) > 0 && len(e.ID) <= 128 && e.ContractVersion == 2 && !e.OccurredAt.IsZero() && e.Type == "payment."+e.Payment.Status && validPayment(e.Payment)
 }
 
 // AcceptEvent persists verified, normalized inbox and status/due atomically.

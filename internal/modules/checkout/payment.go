@@ -20,15 +20,15 @@ func applyPayment(ctx context.Context, tx pgx.Tx, tenant string, id uuid.UUID, p
 	if !validPayment(p) {
 		return false, ErrPaymentMismatch
 	}
-	var merchant, reference, state string
+	var merchant, reference, order, state string
 	var principal, version int64
 	var providerID *string
-	err := tx.QueryRow(ctx, `SELECT cfg.merchant_code,c.notipay_reference,c.principal,c.payment_state,c.payment_version,c.notipay_id
-		FROM `+database.TenantTable(tenant, "portal_checkout")+` c JOIN `+database.TenantTable(tenant, "portal_payment_config")+` cfg ON cfg.id=c.payment_config_id WHERE c.id=$1 FOR UPDATE OF c`, id).Scan(&merchant, &reference, &principal, &state, &version, &providerID)
+	err := tx.QueryRow(ctx, `SELECT cfg.merchant_code,c.notipay_reference,c.notipay_order_id,c.principal,c.payment_state,c.payment_version,c.notipay_id
+		FROM `+database.TenantTable(tenant, "portal_checkout")+` c JOIN `+database.TenantTable(tenant, "portal_payment_config")+` cfg ON cfg.id=c.payment_config_id WHERE c.id=$1 FOR UPDATE OF c`, id).Scan(&merchant, &reference, &order, &principal, &state, &version, &providerID)
 	if err != nil {
 		return false, err
 	}
-	if p.MerchantCode != merchant || p.Reference != reference || p.Amount != principal || (providerID != nil && *providerID != p.ID) {
+	if p.OrderID != order || p.MerchantCode != merchant || p.Reference != reference || p.Amount != principal || (providerID != nil && *providerID != p.ID) {
 		return false, ErrPaymentMismatch
 	}
 	if providerID != nil {
@@ -58,7 +58,7 @@ func applyPayment(ctx context.Context, tx pgx.Tx, tenant string, id uuid.UUID, p
 		return false, ErrPaymentVersionConflict
 	}
 	_, err = tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "portal_checkout")+` SET notipay_id=$2,unique_code=$3,total=$4,qris_payload=$5,merchant_name=$6,expires_at=$7,checking_ends_at=$8,payment_state=$9::varchar,payment_version=$10,
-		next_action_at=CASE WHEN $9::varchar='expired' THEN NULL WHEN $9::varchar='succeeded' THEN NOW() ELSE NOW()+INTERVAL '5 seconds' END,last_error_code=NULL,updated_at=NOW() WHERE id=$1`, id, p.ID, p.UniqueCode, p.Total, p.QRISPayload, p.MerchantName, p.ExpiresAt, p.CheckingEndsAt, next, p.StatusVersion)
+		next_action_at=CASE WHEN $9::varchar='expired' THEN NULL WHEN $9::varchar='succeeded' THEN NOW() ELSE NOW()+INTERVAL '10 seconds' END,provider_error_count=0,last_error_code=NULL,updated_at=NOW() WHERE id=$1`, id, p.ID, p.UniqueCode, p.Total, p.QRISPayload, p.MerchantName, p.ExpiresAt, p.CheckingEndsAt, next, p.StatusVersion)
 	if err != nil {
 		return false, err
 	}

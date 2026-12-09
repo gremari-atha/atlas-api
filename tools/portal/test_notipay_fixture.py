@@ -16,7 +16,7 @@ class NotipayFixtureTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         origin = f"http://127.0.0.1:{server.server_port}"
         body = {"merchant_code": "fixture", "amount": 5900, "mode": "qris_payload",
-                "reference_id": "checkout-synthetic"}
+                "reference_id": "checkout-synthetic", "order_id": "synthetic-order"}
 
         def create(body):
             request = Request(origin + "/api/v1/transactions", json.dumps(body).encode(), {
@@ -32,13 +32,16 @@ class NotipayFixtureTest(unittest.TestCase):
 
         status, first = create(body)
         self.assertEqual(status, 201)
-        self.assertEqual(first["data"]["total"], 5937)
+        self.assertEqual(first["gross_amount"], "5937.00")
+        self.assertEqual(first["atlas"]["principal_amount"], 5900)
+        self.assertEqual(first["order_id"], "synthetic-order")
+        self.assertNotIn("data", first)
         status, retry = create(body)
         self.assertEqual(status, 200)
-        self.assertEqual(retry["data"]["id"], first["data"]["id"])
+        self.assertEqual(retry["transaction_id"], first["transaction_id"])
         status, conflict = create(dict(body, amount=6000))
         self.assertEqual(status, 409)
-        self.assertEqual(conflict["error"]["code"], "idempotency_conflict")
+        self.assertEqual(conflict["atlas"]["error_code"], "idempotency_conflict")
 
 
 if __name__ == "__main__":

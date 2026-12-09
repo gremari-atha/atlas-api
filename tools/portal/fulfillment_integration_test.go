@@ -12,6 +12,7 @@ import (
 
 	"atlas-api/internal/modules/checkout"
 	"atlas-api/internal/modules/transaction"
+	"atlas-api/internal/testnotipay"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -25,9 +26,9 @@ func paidCheckout(t *testing.T, f *catalogFixture) (*checkout.Store, checkout.Sc
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	payment := checkout.Payment{ID: uuid.New().String(), Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: uuid.New().String(), Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
 	eventID := uuid.New().String()
-	raw, _ := json.Marshal(map[string]any{"id": eventID, "type": "payment.success", "contract_version": 1, "occurred_at": now, "payment": payment})
+	raw, _ := json.Marshal(testnotipay.Event(eventID, "payment.success", now, payment))
 	signedNotipayRequest(t, f, scope.PortalID, raw, eventID, "synthetic", 204)
 	return store, scope, intent
 }

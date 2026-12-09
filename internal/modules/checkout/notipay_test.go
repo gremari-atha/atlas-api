@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"atlas-api/internal/modules/checkout"
+	"atlas-api/internal/testnotipay"
 )
 
 func TestNotipayAdapterRetriesOriginalIntentWithoutSecondPayment(t *testing.T) {
@@ -50,14 +51,14 @@ func TestNotipayAdapterRetriesOriginalIntentWithoutSecondPayment(t *testing.T) {
 			return
 		} // commit occurred; response lost.
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"data": checkout.Payment{ID: "synthetic-payment", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic merchant", Mode: "qris_payload", Reference: "portal:synthetic", Amount: 5900, UniqueCode: 37, Total: 5937, QRISPayload: "synthetic-qr", Status: "pending", StatusVersion: 1, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), CheckingEndsAt: time.Now().UTC().Add(2 * time.Minute)}})
+		json.NewEncoder(w).Encode(testnotipay.Representation(checkout.Payment{OrderID: "synthetic-order", ID: "synthetic-payment", Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic merchant", Mode: "qris_payload", Reference: "portal:synthetic", Amount: 5900, UniqueCode: 37, Total: 5937, QRISPayload: "synthetic-qr", Status: "pending", StatusVersion: 1, CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Minute), CheckingEndsAt: time.Now().UTC().Add(2 * time.Minute)}))
 	}))
 	defer server.Close()
 	client, err := checkout.NewNotipay(server.URL, server.Client().Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := []byte(`{"merchant_code":"fixture","amount":5900,"mode":"qris_payload","reference_id":"portal:synthetic"}`)
+	body := []byte(`{"order_id":"synthetic-order","merchant_code":"fixture","amount":5900,"mode":"qris_payload","reference_id":"portal:synthetic"}`)
 	if _, err := client.Create(context.Background(), "synthetic-api", "stable-synthetic-key", body); err == nil {
 		t.Fatal("lost response reported as successful or definitely absent")
 	}
@@ -76,9 +77,9 @@ func TestNotipayAdapterFailsClosedOnRedirectAndUntrustedSuccess(t *testing.T) {
 		status     int
 	}{
 		{"redirect", "", 307},
-		{"negative unique", `{"data":{"id":"p","kind":"payment","merchant_code":"fixture","mode":"qris_payload","reference_id":"ref","amount":5900,"unique_code":-1,"total":5899,"qris_payload":"qr","status":"pending","status_version":1,"created_at":"2026-12-03T00:00:00Z","expires_at":"2026-12-03T00:15:00Z","checking_ends_at":"2026-12-03T00:17:00Z"}}`, 201},
-		{"foreign amount", `{"data":{"id":"p","kind":"payment","merchant_code":"fixture","mode":"qris_payload","reference_id":"ref","amount":6000,"unique_code":37,"total":6037,"qris_payload":"qr","status":"pending","status_version":1,"created_at":"2026-12-03T00:00:00Z","expires_at":"2026-12-03T00:15:00Z","checking_ends_at":"2026-12-03T00:17:00Z"}}`, 201},
-		{"missing deadlines", `{"data":{"id":"p"}}`, 201},
+		{"negative unique", strings.Replace(strings.Replace(pendingV2, `"unique_code":37`, `"unique_code":-1`, 1), `"gross_amount":"5937.00"`, `"gross_amount":"5899.00"`, 1), 201},
+		{"foreign amount", strings.Replace(strings.Replace(pendingV2, `"principal_amount":5900`, `"principal_amount":6000`, 1), `"gross_amount":"5937.00"`, `"gross_amount":"6037.00"`, 1), 201},
+		{"missing deadlines", strings.Replace(pendingV2, `"expires_at":"2026-12-08T00:15:00Z",`, "", 1), 201},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -92,7 +93,7 @@ func TestNotipayAdapterFailsClosedOnRedirectAndUntrustedSuccess(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = client.Create(context.Background(), "SYNTHETIC_API_CANARY", "stable-key", []byte(`{"merchant_code":"fixture","amount":5900,"mode":"qris_payload","reference_id":"ref"}`))
+			_, err = client.Create(context.Background(), "SYNTHETIC_API_CANARY", "stable-key", []byte(intentV2))
 			if !errors.Is(err, checkout.ErrProviderUnknown) {
 				t.Fatalf("untrusted provider result accepted: %v", err)
 			}
@@ -116,14 +117,14 @@ func TestNotipayAdapterDistinguishesExplicitRejectionFromUnknownOutcome(t *testi
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(test.status)
-				json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": test.code, "message": "SYNTHETIC_PRIVATE_MESSAGE"}})
+				json.NewEncoder(w).Encode(map[string]any{"status_code": fmt.Sprint(test.status), "atlas": map[string]any{"error_code": test.code}, "status_message": "SYNTHETIC_PRIVATE_MESSAGE"})
 			}))
 			defer server.Close()
 			client, err := checkout.NewNotipay(server.URL, server.Client().Transport)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = client.Create(context.Background(), "SYNTHETIC_PRIVATE_API", "stable-key", []byte(`{"merchant_code":"fixture","amount":5900,"mode":"qris_payload","reference_id":"ref"}`))
+			_, err = client.Create(context.Background(), "SYNTHETIC_PRIVATE_API", "stable-key", []byte(`{"order_id":"synthetic-order","merchant_code":"fixture","amount":5900,"mode":"qris_payload","reference_id":"ref"}`))
 			var rejection *checkout.ProviderRejection
 			if errors.As(err, &rejection) != test.rejected {
 				t.Fatalf("rejection classification: %v", err)
@@ -164,18 +165,18 @@ func TestNotipayAdapterNeverHidesPossibleCommitBehindImplicitRetry(t *testing.T)
 		w.Header().Set("Content-Type", "application/json")
 		if call > 2 {
 			w.WriteHeader(401)
-			w.Write([]byte(`{"error":{"code":"unauthenticated"}}`))
+			w.Write([]byte(`{"status_code":"401","atlas":{"error_code":"unauthenticated"}}`))
 			return
 		}
 		now := time.Now().UTC()
-		json.NewEncoder(w).Encode(map[string]any{"data": checkout.Payment{ID: "synthetic-warm", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: "ref", Amount: 5900, UniqueCode: 37, Total: 5937, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}})
+		json.NewEncoder(w).Encode(testnotipay.Representation(checkout.Payment{OrderID: "synthetic-order", ID: "synthetic-warm", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: "ref", Amount: 5900, UniqueCode: 37, Total: 5937, QRISPayload: "qr", Status: "pending", StatusVersion: 1, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}))
 	}))
 	defer server.Close()
 	client, err := checkout.NewNotipay(server.URL, server.Client().Transport)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := []byte(`{"merchant_code":"fixture","amount":5900,"mode":"qris_payload","reference_id":"ref"}`)
+	body := []byte(`{"order_id":"synthetic-order","merchant_code":"fixture","amount":5900,"mode":"qris_payload","reference_id":"ref"}`)
 	if _, err := client.Create(context.Background(), "synthetic", "warm-connection", body); err != nil {
 		t.Fatal(err)
 	}

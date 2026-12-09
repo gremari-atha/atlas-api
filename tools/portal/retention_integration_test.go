@@ -17,6 +17,7 @@ import (
 	"atlas-api/internal/modules/transaction"
 	"atlas-api/internal/scheduler"
 	"atlas-api/internal/testenv"
+	"atlas-api/internal/testnotipay"
 	"github.com/google/uuid"
 	"github.com/hibiken/asynq"
 	"github.com/jackc/pgx/v5"
@@ -79,9 +80,9 @@ func TestPortalCleanupWorkerStartupPurgesOldUnknownAndNeverReconstructsIt(t *tes
 		t.Fatalf("purge scope wrong ops%d users%d configs%d promos%d err%v", operations, users, configs, promos, err)
 	}
 	now := time.Now().UTC()
-	payment := checkout.Payment{ID: "synthetic-old-payment", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: "synthetic-old-payment", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
 	eventID := uuid.New().String()
-	raw, _ := json.Marshal(map[string]any{"id": eventID, "type": "payment.success", "contract_version": 1, "occurred_at": now, "payment": payment})
+	raw, _ := json.Marshal(testnotipay.Event(eventID, "payment.success", now, payment))
 	signedNotipayRequest(t, f, scope.PortalID, raw, eventID, "synthetic", 204)
 	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM portal_http.portal_checkout`).Scan(&operations); err != nil || operations != 0 {
 		t.Fatal("old signed success recreated purged purchase")
@@ -186,9 +187,9 @@ func TestPortalCleanupExpiresShortLivedSecretsWithoutBreakingReplayOrRotatedInte
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	payment := checkout.Payment{ID: "synthetic-post-cleanup", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 3, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: "synthetic-post-cleanup", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 3, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
 	eventID := uuid.New().String()
-	raw, _ := json.Marshal(map[string]any{"id": eventID, "type": "payment.success", "contract_version": 1, "occurred_at": now, "payment": payment})
+	raw, _ := json.Marshal(testnotipay.Event(eventID, "payment.success", now, payment))
 	signedNotipayRequest(t, f, portalID, raw, eventID, "rotated-original", 204)
 	var accepted bool
 	if err := f.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM portal_http.portal_webhook_event WHERE event_id=$1)`, eventID).Scan(&accepted); err != nil || !accepted {
@@ -221,6 +222,7 @@ func TestPortalCleanupBoundedBatchContinuesOnExistingTick(t *testing.T) {
 		INSERT INTO portal_http.portal_checkout SELECT (jsonb_populate_record(NULL::portal_http.portal_checkout,to_jsonb(s)||jsonb_build_object(
 		'id',gen_random_uuid(),'browser_id',gen_random_uuid(),'client_intent_key',gen_random_uuid()::text,'support_reference','AT-'||gen_random_uuid()::text,
 		'ap_id','AP'||translate(upper(substr(md5(i::text),1,26)),'0189','GHIJ'),'notipay_reference','synthetic-batch-'||i,'notipay_idempotency_key','synthetic-key-'||i,
+		'notipay_order_id','atlas-portal-'||md5(i::text),'notipay_request',jsonb_build_object('order_id','atlas-portal-'||md5(i::text)),
 		'created_at',clock_timestamp()-INTERVAL '2 years'))).* FROM synthetic_checkout s CROSS JOIN generate_series(1,204) i;
 		UPDATE portal_http.portal_checkout SET purge_after=clock_timestamp()-INTERVAL '1 second'`, pgx.QueryExecModeSimpleProtocol, intent.ID); err != nil {
 		t.Fatal(err)
@@ -486,7 +488,7 @@ func TestPortalCleanupWhileNotipayInFlightCannotRecreatePurgedControl(t *testing
 		<-release
 		now := time.Now().UTC()
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"data": checkout.Payment{ID: "synthetic-late-purged", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}})
+		json.NewEncoder(w).Encode(testnotipay.Representation(checkout.Payment{OrderID: testnotipay.Order(request.Reference), ID: "synthetic-late-purged", Kind: "payment", MerchantCode: "fixture", Mode: "qris_payload", Reference: request.Reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}))
 	}))
 	defer server.Close()
 	defer unblock()

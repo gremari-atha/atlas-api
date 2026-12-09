@@ -14,6 +14,7 @@ import (
 type Provider interface {
 	Create(context.Context, string, string, []byte) (Payment, error)
 	Read(context.Context, string, string) (Payment, error)
+	ReadOrder(context.Context, string, string) (Payment, error)
 }
 type CredentialReader func(context.Context, string, uuid.UUID, uuid.UUID) (string, error)
 type Processor struct {
@@ -33,6 +34,8 @@ type work struct {
 	body                            []byte
 	principal, generation           int64
 	first                           bool
+	order                           string
+	fenced                          bool
 }
 
 // Process performs at most one provider request, outside the capacity lock.
@@ -49,9 +52,9 @@ func (p *Processor) Process(ctx context.Context, tenant string, id uuid.UUID) er
 	defer tx.Rollback(ctx)
 	var task work
 	var due, unleased bool
-	err = tx.QueryRow(ctx, `SELECT c.portal_id,c.payment_config_id,c.notipay_id,c.notipay_idempotency_key,c.notipay_reference,c.notipay_request,c.principal,c.payment_state,c.generation,p.merchant_code,
+	err = tx.QueryRow(ctx, `SELECT c.portal_id,c.payment_config_id,c.notipay_id,c.notipay_idempotency_key,c.notipay_reference,c.notipay_request,c.principal,c.payment_state,c.generation,p.merchant_code,c.notipay_order_id,c.provider_create_fenced,
 		(c.next_action_at IS NOT NULL AND c.next_action_at<=NOW() AND c.purge_after>clock_timestamp()),(c.lease_until IS NULL OR c.lease_until<=NOW())
-		FROM `+database.TenantTable(tenant, "portal_checkout")+` c JOIN `+database.TenantTable(tenant, "portal_payment_config")+` p ON p.id=c.payment_config_id WHERE c.id=$1 FOR UPDATE OF c`, id).Scan(&task.portalID, &task.config, &task.providerID, &task.key, &task.reference, &task.body, &task.principal, &task.state, &task.generation, &task.merchant, &due, &unleased)
+		FROM `+database.TenantTable(tenant, "portal_checkout")+` c JOIN `+database.TenantTable(tenant, "portal_payment_config")+` p ON p.id=c.payment_config_id WHERE c.id=$1 FOR UPDATE OF c`, id).Scan(&task.portalID, &task.config, &task.providerID, &task.key, &task.reference, &task.body, &task.principal, &task.state, &task.generation, &task.merchant, &task.order, &task.fenced, &due, &unleased)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -74,7 +77,9 @@ func (p *Processor) Process(ctx context.Context, tenant string, id uuid.UUID) er
 	key, requestErr := p.credentials(ctx, tenant, task.portalID, task.config)
 	var payment Payment
 	if requestErr == nil {
-		if task.providerID == nil {
+		if task.providerID == nil && task.fenced {
+			payment, requestErr = p.provider.ReadOrder(ctx, key, task.order)
+		} else if task.providerID == nil {
 			payment, requestErr = p.provider.Create(ctx, key, task.key, task.body)
 		} else {
 			payment, requestErr = p.provider.Read(ctx, key, *task.providerID)
@@ -122,9 +127,12 @@ func (p *Processor) finish(ctx context.Context, tenant string, task work, paymen
 				return err
 			}
 		} else {
-			if _, err := tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "portal_checkout")+` SET payment_state=CASE WHEN payment_state='creating' THEN 'creation_unknown' ELSE payment_state END,last_error_code='payment_unavailable',next_action_at=NOW()+INTERVAL '5 seconds',lease_owner=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1`, task.id); err != nil {
-				return err
+			code := "payment_unavailable"
+			var conflict *ProviderConflict
+			if errors.As(requestErr, &conflict) {
+				code = conflict.Code
 			}
+			return p.unknownResult(ctx, tx, tenant, task.id, code)
 		}
 		return tx.Commit(ctx)
 	}
@@ -135,14 +143,17 @@ func (p *Processor) finish(ctx context.Context, tenant string, task work, paymen
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "portal_checkout")+` SET lease_owner=NULL,lease_until=NULL,next_action_at=CASE WHEN NOT $2 AND payment_state IN ('pending','verifying') THEN NOW()+INTERVAL '5 seconds' ELSE next_action_at END WHERE id=$1`, task.id, changed); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "portal_checkout")+` SET provider_error_count=0,lease_owner=NULL,lease_until=NULL,next_action_at=CASE WHEN NOT $2 AND payment_state IN ('pending','verifying') THEN NOW()+INTERVAL '10 seconds' ELSE next_action_at END WHERE id=$1`, task.id, changed); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
 func (p *Processor) unknownResult(ctx context.Context, tx pgx.Tx, tenant string, id uuid.UUID, code string) error {
-	_, err := tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "portal_checkout")+` SET payment_state=CASE WHEN payment_state='creating' THEN 'creation_unknown' ELSE payment_state END,last_error_code=$2,lease_owner=NULL,lease_until=NULL,next_action_at=NOW()+INTERVAL '5 seconds',updated_at=NOW() WHERE id=$1`, id, code)
+	_, err := tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "portal_checkout")+` SET payment_state=CASE WHEN payment_state='creating' THEN 'creation_unknown' ELSE payment_state END,
+		provider_create_fenced=provider_create_fenced OR $2 IN ('idempotency_conflict','order_id_conflict'),
+		next_action_at=NOW()+make_interval(secs=>LEAST(300,10*(1<<provider_error_count))),provider_error_count=LEAST(6,provider_error_count+1),
+		last_error_code=CASE WHEN provider_create_fenced AND $2='payment_unavailable' THEN last_error_code ELSE $2 END,lease_owner=NULL,lease_until=NULL,updated_at=NOW() WHERE id=$1`, id, code)
 	if err != nil {
 		return err
 	}

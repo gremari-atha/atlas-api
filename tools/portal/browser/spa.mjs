@@ -109,7 +109,7 @@ try {
 	const c = await unsupported.newPage();
 	await navigate(c, input.origin + "/capacity-shop");
 	await c.getByText(/Browser ini tidak mendukung pembelian/).waitFor();
-	await c.getByRole("heading", { name: "Katalog", exact: true }).waitFor();
+	await c.getByRole("heading", { name: "Katalog produk", exact: true }).waitFor();
 	const loss = await browser.newContext({ ignoreHTTPSErrors: true });
 	const d = await loss.newPage();
 	let dropped = false;

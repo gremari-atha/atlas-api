@@ -29,7 +29,7 @@ try {
 		true,
 	);
 	await page
-		.getByRole("heading", { name: "Rincian pembelian", exact: true })
+		.getByRole("heading", { name: "Periksa pilihanmu", exact: true })
 		.waitFor();
 	await page
 		.getByLabel("Nama pelanggan", { exact: true })
@@ -134,11 +134,11 @@ try {
 	console.log("PAID");
 	await messages.next();
 	await page
-		.getByRole("heading", { name: "Simpan kode pembelian", exact: true })
+		.getByRole("heading", { name: "Simpan kode pembelianmu", exact: true })
 		.waitFor();
 	await page.getByText(/^AP[A-Z2-7]{26}$/).waitFor();
 	assert.equal(
-		await page.getByText("Password: synthetic-only", { exact: true }).count(),
+		await page.getByText("synthetic-only", { exact: true }).count(),
 		0,
 	);
 	assert.equal(
@@ -167,7 +167,7 @@ try {
 		.getByRole("link", { name: "Lanjutkan pembelian", exact: true })
 		.click();
 	await page
-		.getByRole("heading", { name: "Simpan kode pembelian", exact: true })
+		.getByRole("heading", { name: "Simpan kode pembelianmu", exact: true })
 		.waitFor();
 	assert.deepEqual(errors, []);
 	console.log(

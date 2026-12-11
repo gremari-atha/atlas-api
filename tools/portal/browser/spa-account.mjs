@@ -30,7 +30,7 @@ try {
 		.getByRole("button", { name: "Lanjutkan dengan AP", exact: true })
 		.click();
 	await page
-		.getByRole("heading", { name: "Simpan kode pembelian", exact: true })
+		.getByRole("heading", { name: "Simpan kode pembelianmu", exact: true })
 		.waitFor();
 	assert.equal(
 		await page.getByText("synthetic-only", { exact: false }).count(),
@@ -54,7 +54,7 @@ try {
 	await page
 		.getByRole("heading", { name: "Informasi akun", exact: true })
 		.waitFor();
-	await page.getByText("Password: synthetic-only", { exact: true }).waitFor();
+	await page.getByText("synthetic-only", { exact: true }).waitFor();
 	await page
 		.getByText("Synthetic current instructions", { exact: true })
 		.waitFor();
@@ -84,7 +84,7 @@ try {
 	assert.equal(current.access_expires_at, original.access_expires_at);
 	const tab = await context.newPage();
 	await tab.goto(page.url());
-	await tab.getByText("Password: synthetic-only", { exact: true }).waitFor();
+	await tab.getByText("synthetic-only", { exact: true }).waitFor();
 	const tabWindow = await tab.evaluate(
 		async (id) =>
 			(
@@ -110,12 +110,12 @@ try {
 		.click();
 	await other.getByRole("alert").waitFor();
 	assert.equal(
-		await other.getByText("Password: synthetic-only", { exact: true }).count(),
+		await other.getByText("synthetic-only", { exact: true }).count(),
 		0,
 	);
 	await page.bringToFront();
 	await page.reload();
-	await page.getByText("Password: synthetic-only", { exact: true }).waitFor();
+	await page.getByText("synthetic-only", { exact: true }).waitFor();
 	assert.equal(
 		await page.evaluate(() =>
 			Object.keys(localStorage).some((k) => /AP|password|otp|token/i.test(k)),
@@ -141,7 +141,7 @@ try {
 		.filter({ hasText: /Salin pesan secara manual/ })
 		.waitFor();
 	await page
-		.getByRole("button", { name: "Lihat RAW Synthetic login", exact: true })
+		.getByRole("button", { name: "Lihat email Synthetic login", exact: true })
 		.click();
 	await page
 		.frameLocator("iframe")
@@ -161,7 +161,7 @@ try {
 	await page.keyboard.press("Escape");
 	await page.getByRole("dialog").waitFor({ state: "hidden" });
 	await page
-		.getByRole("button", { name: "Lihat RAW Synthetic login", exact: true })
+		.getByRole("button", { name: "Lihat email Synthetic login", exact: true })
 		.click();
 	await page
 		.frameLocator("iframe")
@@ -196,13 +196,13 @@ try {
 	console.log("EXPIRE");
 	await input.next();
 	await page.reload();
-	await page.getByText("Password: synthetic-only", { exact: true }).waitFor();
+	await page.getByText("synthetic-only", { exact: true }).waitFor();
 	await page
 		.getByRole("alert")
 		.filter({ hasText: /Waktu akses informasi akun|Akses tidak tersedia/ })
 		.waitFor();
 	assert.equal(
-		await page.getByText("Password: synthetic-only", { exact: true }).count(),
+		await page.getByText("synthetic-only", { exact: true }).count(),
 		0,
 	);
 	assert.equal(

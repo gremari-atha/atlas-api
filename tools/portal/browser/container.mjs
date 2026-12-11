@@ -28,16 +28,16 @@ try {
   console.log("PAYMENT");
   await input.next();
   await page
-    .getByRole("heading", { name: "Simpan kode pembelian", exact: true })
+    .getByRole("heading", { name: "Simpan kode pembelianmu", exact: true })
     .waitFor();
   const ap = await page.getByText(/^AP[A-Z2-7]{26}$/).innerText();
   assert.equal(
-    await page.getByText("Password: synthetic-only", { exact: true }).count(),
+    await page.getByText("synthetic-only", { exact: true }).count(),
     0,
   );
   await page.getByRole("checkbox").check();
   await page.getByRole("button", { name: "Lihat akun", exact: true }).click();
-  await page.getByText("Password: synthetic-only", { exact: true }).waitFor();
+  await page.getByText("synthetic-only", { exact: true }).waitFor();
   await page
     .getByRole("heading", { name: /Synthetic container guide/ })
     .waitFor();
@@ -58,7 +58,7 @@ try {
   console.log("OPENED");
   await input.next();
   await navigate(page, page.url());
-  await page.getByText("Password: synthetic-only", { exact: true }).waitFor();
+  await page.getByText("synthetic-only", { exact: true }).waitFor();
   const after = await page.evaluate(
     async (id) =>
       (
@@ -84,7 +84,7 @@ try {
   console.log("RESTARTED");
   await input.next();
   await navigate(page, page.url());
-  await page.getByText("Password: synthetic-only", { exact: true }).waitFor();
+  await page.getByText("synthetic-only", { exact: true }).waitFor();
   await page
     .getByRole("img", { name: "Logo Synthetic shop", exact: true })
     .waitFor();

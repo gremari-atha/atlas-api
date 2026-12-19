@@ -2,16 +2,29 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"atlas-api/internal/database"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	MaxProductMetadata           = 15
+	MaxProductMetadataFieldRunes = 500
+	MaxTags                      = 3
+	MaxTagRunes                  = 24
+	DefaultAccessWindowMinutes   = 10
+	MinAccessWindowMinutes       = 1
+	MaxAccessWindowMinutes       = 1440
 )
 
 type Error struct {
@@ -53,15 +66,76 @@ type Step struct {
 	Title        string     `json:"title"`
 	Description  string     `json:"description"`
 }
+type MetadataItem struct {
+	Title    string `json:"title"`
+	Metadata string `json:"metadata"`
+}
 type Listing struct {
-	Active       bool       `json:"active"`
-	ImageMediaID *uuid.UUID `json:"image_media_id"`
-	EnableOTP    bool       `json:"enable_otp"`
-	EnableInbox  bool       `json:"enable_inbox"`
-	SubjectIDs   []string   `json:"subject_ids"`
-	Rules        []string   `json:"rules"`
-	LoginSteps   []Step     `json:"login_steps"`
-	Revision     int64      `json:"revision"`
+	Active              bool           `json:"active"`
+	ImageMediaID        *uuid.UUID     `json:"image_media_id"`
+	EnableOTP           bool           `json:"enable_otp"`
+	EnableInbox         bool           `json:"enable_inbox"`
+	SubjectIDs          []string       `json:"subject_ids"`
+	Rules               []string       `json:"rules"`
+	LoginSteps          []Step         `json:"login_steps"`
+	ProductMetadata     []MetadataItem `json:"product_metadata"`
+	Tags                []string       `json:"tags"`
+	AccessWindowMinutes int            `json:"access_window_minutes"`
+	Revision            int64          `json:"revision"`
+
+	// accessWindowMinutesSet distinguishes an omitted field (legacy payload,
+	// default 10) from an explicit zero/out-of-range value (422).
+	accessWindowMinutesSet bool
+}
+
+// UnmarshalJSON preserves legacy Product Platform payloads that omit the new
+// portal fields while still rejecting explicit invalid access_window_minutes
+// through validate instead of decoding them as zero.
+func (l *Listing) UnmarshalJSON(data []byte) error {
+	type rawListing struct {
+		Active              bool            `json:"active"`
+		ImageMediaID        *uuid.UUID      `json:"image_media_id"`
+		EnableOTP           bool            `json:"enable_otp"`
+		EnableInbox         bool            `json:"enable_inbox"`
+		SubjectIDs          []string        `json:"subject_ids"`
+		Rules               []string        `json:"rules"`
+		LoginSteps          []Step          `json:"login_steps"`
+		ProductMetadata     []MetadataItem  `json:"product_metadata"`
+		Tags                []string        `json:"tags"`
+		AccessWindowMinutes json.RawMessage `json:"access_window_minutes"`
+		Revision            int64           `json:"revision"`
+	}
+	var raw rawListing
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	l.Active = raw.Active
+	l.ImageMediaID = raw.ImageMediaID
+	l.EnableOTP = raw.EnableOTP
+	l.EnableInbox = raw.EnableInbox
+	l.SubjectIDs = raw.SubjectIDs
+	l.Rules = raw.Rules
+	l.LoginSteps = raw.LoginSteps
+	l.ProductMetadata = raw.ProductMetadata
+	l.Tags = raw.Tags
+	l.Revision = raw.Revision
+	l.AccessWindowMinutes = DefaultAccessWindowMinutes
+	l.accessWindowMinutesSet = false
+	if len(raw.AccessWindowMinutes) > 0 {
+		l.accessWindowMinutesSet = true
+		l.AccessWindowMinutes = 0
+		decoder := json.NewDecoder(bytes.NewReader(raw.AccessWindowMinutes))
+		decoder.UseNumber()
+		var decoded any
+		if err := decoder.Decode(&decoded); err == nil {
+			if number, ok := decoded.(json.Number); ok {
+				if minutes, err := strconv.Atoi(number.String()); err == nil {
+					l.AccessWindowMinutes = minutes
+				}
+			}
+		}
+	}
+	return nil
 }
 
 type Store struct{ db *pgxpool.Pool }
@@ -74,10 +148,22 @@ type Querier interface {
 }
 
 func ReadListing(ctx context.Context, q Querier, tenant string, id int64) (*Listing, error) {
-	value := &Listing{SubjectIDs: []string{}, Rules: []string{}, LoginSteps: []Step{}}
-	err := q.QueryRow(ctx, `SELECT active,image_media_id,enable_otp,enable_inbox,rules,revision,ARRAY(SELECT email_subject_id::text FROM `+database.TenantTable(tenant, "portal_listing_subject")+` WHERE platform_product_id=$1 ORDER BY email_subject_id) FROM `+database.TenantTable(tenant, "platform_product_portal")+` WHERE platform_product_id=$1`, id).Scan(&value.Active, &value.ImageMediaID, &value.EnableOTP, &value.EnableInbox, &value.Rules, &value.Revision, &value.SubjectIDs)
+	value := &Listing{SubjectIDs: []string{}, Rules: []string{}, LoginSteps: []Step{}, ProductMetadata: []MetadataItem{}, Tags: []string{}}
+	var rawMetadata []byte
+	err := q.QueryRow(ctx, `SELECT active,image_media_id,enable_otp,enable_inbox,rules,product_metadata,tags,access_window_minutes,revision,ARRAY(SELECT email_subject_id::text FROM `+database.TenantTable(tenant, "portal_listing_subject")+` WHERE platform_product_id=$1 ORDER BY email_subject_id) FROM `+database.TenantTable(tenant, "platform_product_portal")+` WHERE platform_product_id=$1`, id).Scan(&value.Active, &value.ImageMediaID, &value.EnableOTP, &value.EnableInbox, &value.Rules, &rawMetadata, &value.Tags, &value.AccessWindowMinutes, &value.Revision, &value.SubjectIDs)
 	if err != nil {
 		return nil, classify(err)
+	}
+	if len(rawMetadata) > 0 && string(rawMetadata) != "null" {
+		if err := json.Unmarshal(rawMetadata, &value.ProductMetadata); err != nil {
+			return nil, invalid("invalid_product_metadata")
+		}
+	}
+	if value.ProductMetadata == nil {
+		value.ProductMetadata = []MetadataItem{}
+	}
+	if value.Tags == nil {
+		value.Tags = []string{}
 	}
 	rows, err := q.Query(ctx, `SELECT id,image_media_id,title,description FROM `+database.TenantTable(tenant, "portal_login_step")+` WHERE platform_product_id=$1 ORDER BY position`, id)
 	if err != nil {
@@ -117,6 +203,41 @@ func validate(value *Listing) ([]int64, error) {
 			return nil, invalid("invalid_rule")
 		}
 		value.Rules[i] = rule
+	}
+	if len(value.ProductMetadata) > MaxProductMetadata {
+		return nil, invalid("invalid_product_metadata")
+	}
+	for i := range value.ProductMetadata {
+		item := &value.ProductMetadata[i]
+		item.Title = strings.TrimSpace(item.Title)
+		item.Metadata = strings.TrimSpace(item.Metadata)
+		if item.Title == "" || item.Metadata == "" ||
+			utf8.RuneCountInString(item.Title) > MaxProductMetadataFieldRunes ||
+			utf8.RuneCountInString(item.Metadata) > MaxProductMetadataFieldRunes {
+			return nil, invalid("invalid_product_metadata")
+		}
+	}
+	if value.ProductMetadata == nil {
+		value.ProductMetadata = []MetadataItem{}
+	}
+	if len(value.Tags) > MaxTags {
+		return nil, invalid("invalid_tag")
+	}
+	for i, tag := range value.Tags {
+		tag = strings.TrimSpace(tag)
+		if tag == "" || utf8.RuneCountInString(tag) > MaxTagRunes {
+			return nil, invalid("invalid_tag")
+		}
+		value.Tags[i] = tag
+	}
+	if value.Tags == nil {
+		value.Tags = []string{}
+	}
+	if value.AccessWindowMinutes == 0 && !value.accessWindowMinutesSet {
+		value.AccessWindowMinutes = DefaultAccessWindowMinutes
+	}
+	if value.AccessWindowMinutes < MinAccessWindowMinutes || value.AccessWindowMinutes > MaxAccessWindowMinutes {
+		return nil, invalid("invalid_access_window")
 	}
 	for i := range value.LoginSteps {
 		step := &value.LoginSteps[i]
@@ -217,7 +338,11 @@ func (s *Store) Save(ctx context.Context, tenant string, id int64, name string, 
 			return 0, classify(err)
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "platform_product_portal")+` SET active=$2,image_media_id=$3,enable_otp=$4,enable_inbox=$5,rules=$6,updated_at=NOW() WHERE platform_product_id=$1`, id, value.Active, value.ImageMediaID, value.EnableOTP, value.EnableInbox, value.Rules); err != nil {
+	productMetadata, err := json.Marshal(value.ProductMetadata)
+	if err != nil {
+		return 0, invalid("invalid_product_metadata")
+	}
+	if _, err := tx.Exec(ctx, `UPDATE `+database.TenantTable(tenant, "platform_product_portal")+` SET active=$2,image_media_id=$3,enable_otp=$4,enable_inbox=$5,rules=$6,product_metadata=$7::jsonb,tags=$8,access_window_minutes=$9,updated_at=NOW() WHERE platform_product_id=$1`, id, value.Active, value.ImageMediaID, value.EnableOTP, value.EnableInbox, value.Rules, string(productMetadata), value.Tags, value.AccessWindowMinutes); err != nil {
 		return 0, classify(err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM `+database.TenantTable(tenant, "portal_listing_subject")+` WHERE platform_product_id=$1`, id); err != nil {

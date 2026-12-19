@@ -49,12 +49,12 @@ func (h *Handler) portalScope(next http.Handler) http.Handler {
 }
 
 func (h *Handler) publicConfig(w http.ResponseWriter, r *http.Request) {
-	var brand, whatsapp, theme string
+	var brand, whatsapp, theme, colorTheme string
 	var enabled bool
 	var logo *uuid.UUID
 	var logoKey *string
 	tenant := identity(r).Tenant
-	err := h.db.QueryRow(r.Context(), `SELECT c.brand_name,c.whatsapp,c.theme,c.sales_enabled,c.logo_media_id,m.storage_key FROM `+database.TenantTable(tenant, "portal_config")+` c LEFT JOIN `+database.TenantTable(tenant, "media_asset")+` m ON m.id=c.logo_media_id AND m.state='ready' WHERE c.singleton`).Scan(&brand, &whatsapp, &theme, &enabled, &logo, &logoKey)
+	err := h.db.QueryRow(r.Context(), `SELECT c.brand_name,c.whatsapp,c.theme,c.color_theme,c.sales_enabled,c.logo_media_id,m.storage_key FROM `+database.TenantTable(tenant, "portal_config")+` c LEFT JOIN `+database.TenantTable(tenant, "media_asset")+` m ON m.id=c.logo_media_id AND m.state='ready' WHERE c.singleton`).Scan(&brand, &whatsapp, &theme, &colorTheme, &enabled, &logo, &logoKey)
 	if err != nil {
 		fail(w, r, 503, "portal_unavailable")
 		return
@@ -65,7 +65,7 @@ func (h *Handler) publicConfig(w http.ResponseWriter, r *http.Request) {
 		logoURL = &value
 	}
 	response.JSON(w, 200, map[string]any{"data": map[string]any{
-		"brand_name": brand, "whatsapp": whatsapp, "theme": theme, "sales_enabled": enabled, "logo_media_id": logo, "configured": true,
+		"brand_name": brand, "whatsapp": whatsapp, "theme": theme, "color_theme": colorTheme, "sales_enabled": enabled, "logo_media_id": logo, "configured": true,
 		"logo_url": logoURL,
 	}})
 }

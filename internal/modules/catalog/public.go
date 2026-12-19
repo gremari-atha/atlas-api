@@ -23,6 +23,7 @@ type Item struct {
 	ImageURL    *string  `json:"image_url"`
 	Available   bool     `json:"available"`
 	Rules       []string `json:"rules,omitempty"`
+	Tags        []string `json:"tags"`
 	variantID   int64
 }
 
@@ -60,16 +61,19 @@ func salesEnabled(ctx context.Context, tx pgx.Tx, tenant string) (bool, error) {
 }
 
 func publicItemsQuery(tenant string) string {
-	return `SELECT p.id,p.name,v.id,v.name,v.base_price,v.duration,m.storage_key,x.rules FROM ` + database.TenantTable(tenant, "platform_product") + ` p JOIN ` + database.TenantTable(tenant, "platform_product_portal") + ` x ON x.platform_product_id=p.id JOIN ` + database.TenantTable(tenant, "product_variant") + ` v ON v.id=p.product_variant_id LEFT JOIN ` + database.TenantTable(tenant, "media_asset") + ` m ON m.id=x.image_media_id AND m.state='ready' WHERE p.platform='portal' AND x.active`
+	return `SELECT p.id,p.name,v.id,v.name,v.base_price,v.duration,m.storage_key,x.rules,x.tags FROM ` + database.TenantTable(tenant, "platform_product") + ` p JOIN ` + database.TenantTable(tenant, "platform_product_portal") + ` x ON x.platform_product_id=p.id JOIN ` + database.TenantTable(tenant, "product_variant") + ` v ON v.id=p.product_variant_id LEFT JOIN ` + database.TenantTable(tenant, "media_asset") + ` m ON m.id=x.image_media_id AND m.state='ready' WHERE p.platform='portal' AND x.active`
 }
 
 func scanItem(row pgx.Row) (Item, error) {
 	var item Item
 	var key *string
-	err := row.Scan(&item.ID, &item.Name, &item.variantID, &item.VariantName, &item.BasePrice, &item.Duration, &key, &item.Rules)
+	err := row.Scan(&item.ID, &item.Name, &item.variantID, &item.VariantName, &item.BasePrice, &item.Duration, &key, &item.Rules, &item.Tags)
 	if key != nil {
 		value := "/_portal-media/" + *key
 		item.ImageURL = &value
+	}
+	if item.Tags == nil {
+		item.Tags = []string{}
 	}
 	return item, classify(err)
 }
@@ -108,30 +112,49 @@ func (s *Store) Catalog(ctx context.Context, tenant string, page, limit int) ([]
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM `+database.TenantTable(tenant, "platform_product_portal")+` WHERE active`).Scan(&total); err != nil {
 		return nil, 0, classify(err)
 	}
-	rows, err := tx.Query(ctx, publicItemsQuery(tenant)+` ORDER BY p.id LIMIT $1 OFFSET $2`, limit, (page-1)*limit)
+	rows, err := tx.Query(ctx, publicItemsQuery(tenant)+` ORDER BY p.id`)
 	if err != nil {
 		return nil, 0, classify(err)
 	}
+	all := []Item{}
 	for rows.Next() {
 		item, err := scanItem(rows)
 		if err != nil {
 			rows.Close()
 			return nil, 0, err
 		}
-		items = append(items, item)
+		all = append(all, item)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return nil, 0, classify(err)
 	}
-	for i := range items {
-		items[i].Available, err = available(ctx, tx, tenant, items[i].variantID)
+	for i := range all {
+		all[i].Available, err = available(ctx, tx, tenant, all[i].variantID)
 		if err != nil {
 			return nil, 0, err
 		}
 	}
-	return items, total, nil
+	// Sort globally before pagination: available listings first, then
+	// out-of-stock, preserving id ASC order inside each group.
+	ordered := make([]Item, 0, len(all))
+	for _, item := range all {
+		if item.Available {
+			ordered = append(ordered, item)
+		}
+	}
+	for _, item := range all {
+		if !item.Available {
+			ordered = append(ordered, item)
+		}
+	}
+	start := (page - 1) * limit
+	if start >= len(ordered) {
+		return []Item{}, total, nil
+	}
+	end := min(start+limit, len(ordered))
+	return ordered[start:end], total, nil
 }
 
 func (s *Store) Detail(ctx context.Context, tenant string, id int64) (Item, error) {

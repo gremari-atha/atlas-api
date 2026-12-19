@@ -24,7 +24,7 @@ try {
     .fill("Synthetic container buyer");
   await page.getByRole("button", { name: "Bayar", exact: true }).click();
   await page.getByRole("img", { name: "QR pembayaran", exact: true }).waitFor();
-  await page.getByText(/Total Notipay:.*7.037/).waitFor();
+  await page.getByText(/Total bayar:.*7.037/).waitFor();
   console.log("PAYMENT");
   await input.next();
   await page

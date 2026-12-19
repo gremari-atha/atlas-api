@@ -8,6 +8,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -341,4 +342,118 @@ func TestPortalCatalogTenantIsolationAndScopedPromos(t *testing.T) {
 	}
 	// Large new nested payloads must be bounded before generic legacy decoding.
 	f.request("POST", "/platform-product", `{"platform":"portal","name":"Too large","product_variant_id":"1","portal":{"rules":["`+strings.Repeat("x", 40<<10)+`"]}}`, 400)
+}
+
+func TestPortalListingRedesignFieldsValidateAndRoundTrip(t *testing.T) {
+	f := newCatalogFixture(t)
+	old := f.request("POST", "/platform-product", `{"platform":"portal","name":"Legacy defaults","product_variant_id":"1","portal":{"active":true}}`, 201)
+	legacy := old["portal"].(map[string]any)
+	if legacy["access_window_minutes"] != float64(10) || len(legacy["tags"].([]any)) != 0 || len(legacy["product_metadata"].([]any)) != 0 {
+		t.Fatalf("legacy payload defaults missing: %v", legacy)
+	}
+	if _, err := f.pool.Exec(context.Background(), `INSERT INTO portal_http.product_variant(name,duration,interval,cooldown,base_price,product_id) VALUES('Second variant',7200000,7200000,0,9000,1)`); err != nil {
+		t.Fatal(err)
+	}
+	created := f.request("POST", "/platform-product", `{"platform":"portal","name":"Configured","product_variant_id":"2","portal":{"active":true,"product_metadata":[{"title":" PIN ","metadata":" pin "},{"title":"Kunci","metadata":"key"}],"tags":[" Paket 1 bulan ","Lisensi tahunan","Berbagi 6 pengguna"],"access_window_minutes":30}}`, 201)
+	portal := created["portal"].(map[string]any)
+	if portal["access_window_minutes"] != float64(30) {
+		t.Fatalf("duration not saved: %v", portal)
+	}
+	metadata := portal["product_metadata"].([]any)
+	if len(metadata) != 2 || metadata[0].(map[string]any)["title"] != "PIN" || metadata[0].(map[string]any)["metadata"] != "pin" {
+		t.Fatalf("metadata not normalized: %v", metadata)
+	}
+	tags := portal["tags"].([]any)
+	if len(tags) != 3 || tags[0] != "Paket 1 bulan" || tags[2] != "Berbagi 6 pengguna" {
+		t.Fatalf("tags not normalized: %v", tags)
+	}
+	// Re-save the response payload (new client) and verify bounds and round-trip.
+	id := created["id"].(string)
+	portal["revision"] = float64(1)
+	encoded, _ := json.Marshal(map[string]any{"name": "Configured", "portal": portal})
+	updated := f.request("PATCH", "/platform-product/"+id, string(encoded), 200)["portal"].(map[string]any)
+	if updated["revision"] != float64(2) || updated["access_window_minutes"] != float64(30) {
+		t.Fatalf("round-trip update lost fields: %v", updated)
+	}
+	for _, body := range []string{
+		`{"platform":"portal","name":"Bad","product_variant_id":"2","portal":{"access_window_minutes":0}}`,
+		`{"platform":"portal","name":"Bad","product_variant_id":"2","portal":{"access_window_minutes":1441}}`,
+		`{"platform":"portal","name":"Bad","product_variant_id":"2","portal":{"access_window_minutes":-5}}`,
+		`{"platform":"portal","name":"Bad","product_variant_id":"2","portal":{"access_window_minutes":30.5}}`,
+		`{"platform":"portal","name":"Bad","product_variant_id":"2","portal":{"tags":["a","b","c","d"]}}`,
+		`{"platform":"portal","name":"Bad","product_variant_id":"2","portal":{"tags":[""]}}`,
+		`{"platform":"portal","name":"Bad","product_variant_id":"2","portal":{"tags":["1234567890123456789012345"]}}`,
+		`{"platform":"portal","name":"Bad","product_variant_id":"2","portal":{"product_metadata":[{"title":"","metadata":"pin"}]}}`,
+		`{"platform":"portal","name":"Bad","product_variant_id":"2","portal":{"product_metadata":[{"title":"PIN","metadata":"` + strings.Repeat("x", 501) + `"}]}}`,
+	} {
+		f.request("POST", "/platform-product", body, 422)
+	}
+	tooMany := make([]string, 16)
+	for i := range tooMany {
+		tooMany[i] = `{"title":"Judul","metadata":"key"}`
+	}
+	f.request("POST", "/platform-product", `{"platform":"portal","name":"Too many","product_variant_id":"2","portal":{"product_metadata":[`+strings.Join(tooMany, ",")+`]}}`, 422)
+}
+
+func TestPortalCatalogOrdersAvailableFirstAcrossPages(t *testing.T) {
+	f := newCatalogFixture(t)
+	if _, err := f.pool.Exec(context.Background(), `
+		INSERT INTO portal_http.email(email,password) VALUES('one@example.test','synthetic-one'),('two@example.test','synthetic-two');
+		INSERT INTO portal_http.product_variant(name,duration,interval,cooldown,base_price,product_id) VALUES('Two hours',7200000,7200000,0,9000,1);
+		INSERT INTO portal_http.account(account_password,subscription_expiry,status,email_id,product_variant_id) VALUES('synthetic-one',NOW()+INTERVAL '1 day','active',1,1),('synthetic-two',NOW()+INTERVAL '1 day','active',2,2);
+		INSERT INTO portal_http.account_profile(name,max_user,allow_generate,account_id) VALUES('Profile one',1,true,1),('Profile two',1,true,2)`); err != nil {
+		t.Fatal(err)
+	}
+	f.tenantRequest("PUT", `{"slug":"order-shop","brand_name":"Synthetic","whatsapp":"+628123456789","api_key":"synthetic-api","webhook_secret":"synthetic-webhook","merchant_code":"fixture","sales_enabled":true,"revision":0}`, 200)
+	first := f.request("POST", "/platform-product", `{"platform":"portal","name":"First out of stock","product_variant_id":"1","portal":{"active":true,"tags":["Paket 1 bulan"]}}`, 201)
+	second := f.request("POST", "/platform-product", `{"platform":"portal","name":"Second available","product_variant_id":"2","portal":{"active":true,"tags":["Lisensi tahunan","Berbagi 6 pengguna"]}}`, 201)
+	firstID, secondID := first["id"].(string), second["id"].(string)
+	call := func(page, limit int) map[string]any {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/_portal-api/v1/portals/order-shop/catalog?page="+strconv.Itoa(page)+"&limit="+strconv.Itoa(limit), nil)
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("catalog got %d: %s", w.Code, w.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	before := call(1, 1)
+	beforeItems := before["data"].([]any)
+	if len(beforeItems) != 1 || beforeItems[0].(map[string]any)["id"] != firstID {
+		t.Fatalf("available-first tie order failed: %v", before)
+	}
+	firstItem := beforeItems[0].(map[string]any)
+	if firstItem["tags"].([]any)[0] != "Paket 1 bulan" {
+		t.Fatalf("public tags missing: %v", firstItem)
+	}
+	for _, forbidden := range []string{"product_metadata", "access_window_minutes"} {
+		if _, ok := firstItem[forbidden]; ok {
+			t.Fatalf("public item leaked %s: %v", forbidden, firstItem)
+		}
+	}
+	if _, err := f.pool.Exec(context.Background(), `UPDATE portal_http.account_profile SET allow_generate=false WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	// second (id 2) is now the only available item and must move to page 1.
+	body := call(1, 1)
+	items := body["data"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["id"] != secondID {
+		t.Fatalf("available item did not move first: %v", body)
+	}
+	if items[0].(map[string]any)["available"] != true {
+		t.Fatalf("second should be available: %v", items[0])
+	}
+	meta := body["meta"].(map[string]any)
+	if meta["totalPages"] != float64(2) {
+		t.Fatalf("total pages wrong: %v", meta)
+	}
+	pageTwo := call(2, 1)["data"].([]any)
+	if len(pageTwo) != 1 || pageTwo[0].(map[string]any)["id"] != firstID || pageTwo[0].(map[string]any)["available"] != false {
+		t.Fatalf("out-of-stock item not on last page: %v", pageTwo)
+	}
 }

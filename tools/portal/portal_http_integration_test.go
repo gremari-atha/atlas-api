@@ -124,6 +124,33 @@ func TestPortalConfigStartsDisabledAndMasksSecrets(t *testing.T) {
 	}
 }
 
+func TestPortalConfigColorThemeDefaultsValidatesAndPreserves(t *testing.T) {
+	f := newPortalFixture(t)
+	initial := f.tenantRequest("GET", "", 200)["data"].(map[string]any)
+	if initial["color_theme"] != "ocean" {
+		t.Fatalf("unconfigured color_theme: %v", initial["color_theme"])
+	}
+	created := f.tenantRequest("PUT", `{"slug":"theme-shop","brand_name":"Synthetic shop","color_theme":"indigo","revision":0}`, 200)["data"].(map[string]any)
+	if created["color_theme"] != "indigo" {
+		t.Fatalf("saved color_theme: %v", created["color_theme"])
+	}
+	preserved := f.tenantRequest("PUT", `{"slug":"theme-shop","brand_name":"Synthetic shop","revision":1}`, 200)["data"].(map[string]any)
+	if preserved["color_theme"] != "indigo" {
+		t.Fatalf("legacy PUT reset color_theme: %v", preserved["color_theme"])
+	}
+	f.tenantRequest("PUT", `{"slug":"theme-shop","brand_name":"Synthetic shop","color_theme":"neon","revision":2}`, 422)
+	updated := f.tenantRequest("PUT", `{"slug":"theme-shop","brand_name":"Synthetic shop","color_theme":"rose","revision":2}`, 200)["data"].(map[string]any)
+	if updated["color_theme"] != "rose" {
+		t.Fatalf("updated color_theme: %v", updated["color_theme"])
+	}
+	req := httptest.NewRequest("GET", "/_portal-api/v1/portals/theme-shop/config", nil)
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"color_theme":"rose"`) {
+		t.Fatalf("public color_theme missing: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestPortalPublicDisabledConfigAndBrowserBootstrap(t *testing.T) {
 	f := newPortalFixture(t)
 	var beforeCount int

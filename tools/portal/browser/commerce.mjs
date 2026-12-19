@@ -76,7 +76,7 @@ try {
 		.getByRole("button", { name: "Periksa pembelian berjalan", exact: true })
 		.click();
 	await page.getByRole("img", { name: "QR pembayaran", exact: true }).waitFor();
-	await page.getByText(/Total Notipay:.*5.937/).waitFor();
+	await page.getByText(/Total bayar:.*5.937/).waitFor();
 	const paymentURL = page.url();
 	assert.equal(paymentURL.includes("AP"), false);
 	for (const width of [320, 375, 1280]) {

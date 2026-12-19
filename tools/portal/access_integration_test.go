@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"atlas-api/internal/modules/catalog"
 	"atlas-api/internal/modules/checkout"
+	"atlas-api/internal/testnotipay"
 )
 
 type portalBrowser struct {
@@ -421,5 +423,145 @@ func TestPortalCheckoutStatusReportsAccessWithoutOpeningOrDisclosingCredentials(
 	other := b.call("GET", "/checkouts/"+id, "", 200)["data"].(map[string]any)["access"].(map[string]any)
 	if other["state"] != "used" {
 		t.Fatal("status read didn't distinguish other browser owner")
+	}
+}
+
+func TestPortalAccessWindowMinutesPerProductLiveAndImmutable(t *testing.T) {
+	f := newCapacityFixture(t)
+	ctx := context.Background()
+	f.request("PATCH", "/platform-product/1", `{"portal":{"active":true,"access_window_minutes":5,"revision":1}}`, 200)
+
+	store, scope, intent := paidCheckout(t, f)
+	if err := checkout.NewFulfiller(f.pool, nil).Process(ctx, "portal_http", intent.ID); err != nil {
+		t.Fatal(err)
+	}
+	view, err := store.Read(ctx, scope, intent.ID)
+	if err != nil || view.APID == nil {
+		t.Fatal("ready fixture failed")
+	}
+	id, ap := intent.ID.String(), *view.APID
+	browser := newPortalBrowser(t, f.routes)
+	browser.call("POST", "/claims", `{"transaction_id":"`+ap+`"}`, 200)
+	preview := browser.call("GET", "/checkouts/"+id, "", 200)["data"].(map[string]any)
+	if preview["access_window_minutes"] != float64(5) {
+		t.Fatalf("checkout view missing live duration: %v", preview["access_window_minutes"])
+	}
+	opened := browser.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)["data"].(map[string]any)
+	firstDeadline, _ := time.Parse(time.RFC3339Nano, opened["access_expires_at"].(string))
+	firstServer, _ := time.Parse(time.RFC3339Nano, opened["server_time"].(string))
+	span := firstDeadline.Sub(firstServer)
+	if span < 4*time.Minute+50*time.Second || span > 5*time.Minute+5*time.Second {
+		t.Fatalf("access window is not 5 minutes: %v", span)
+	}
+	firstDeadlineText := opened["access_expires_at"].(string)
+
+	f.request("PATCH", "/platform-product/1", `{"portal":{"active":true,"access_window_minutes":30,"revision":2}}`, 200)
+	reopened := browser.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)["data"].(map[string]any)
+	if reopened["access_expires_at"] != firstDeadlineText {
+		t.Fatalf("config change altered an opened window: %v -> %v", firstDeadlineText, reopened["access_expires_at"])
+	}
+	preview = browser.call("GET", "/checkouts/"+id, "", 200)["data"].(map[string]any)
+	if preview["access_window_minutes"] != float64(30) {
+		t.Fatalf("checkout view did not reflect live duration: %v", preview["access_window_minutes"])
+	}
+
+	// An unopened purchase uses the latest duration at first open (no
+	// checkout snapshot for the window). Avoid paidCheckout's fixed portal
+	// config revision write because this fixture already advanced revision.
+	quote, err := catalog.NewStore(f.pool).Quote(ctx, "portal_http", 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var portalID uuid.UUID
+	if err := f.pool.QueryRow(ctx, `SELECT portal_id FROM portal_http.portal_config`).Scan(&portalID); err != nil {
+		t.Fatal(err)
+	}
+	unopenedScope := checkout.Scope{Tenant: "portal_http", PortalID: portalID, BrowserID: uuid.New()}
+	unopenedStore := checkout.NewStore(f.pool, checkout.NewLimiter(checkoutRedis(t), 5, 20))
+	unopenedIntent, _, err := unopenedStore.Prepare(ctx, unopenedScope, checkout.Input{ListingID: 1, CustomerName: "Synthetic", QuoteHash: quote.Hash}, uuid.New().String(), "192.0.2.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reference string
+	if err := f.pool.QueryRow(ctx, `SELECT notipay_reference FROM portal_http.portal_checkout WHERE id=$1`, unopenedIntent.ID).Scan(&reference); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	payment := checkout.Payment{OrderID: testnotipay.Order(reference), ID: uuid.New().String(), Kind: "payment", MerchantCode: "fixture", MerchantName: "Synthetic", Mode: "qris_payload", Reference: reference, Amount: 7000, UniqueCode: 37, Total: 7037, QRISPayload: "qr", Status: "success", StatusVersion: 2, CreatedAt: now, ExpiresAt: now.Add(time.Minute), CheckingEndsAt: now.Add(2 * time.Minute)}
+	eventID := uuid.New().String()
+	raw, _ := json.Marshal(testnotipay.Event(eventID, "payment.success", now, payment))
+	signedNotipayRequest(t, f, unopenedScope.PortalID, raw, eventID, "synthetic", 204)
+	if err := checkout.NewFulfiller(f.pool, nil).Process(ctx, "portal_http", unopenedIntent.ID); err != nil {
+		t.Fatal(err)
+	}
+	unopenedView, err := unopenedStore.Read(ctx, unopenedScope, unopenedIntent.ID)
+	if err != nil || unopenedView.APID == nil {
+		t.Fatal("second ready fixture failed")
+	}
+	secondID, secondAP := unopenedIntent.ID.String(), *unopenedView.APID
+	browser.call("POST", "/claims", `{"transaction_id":"`+secondAP+`"}`, 200)
+	secondOpened := browser.call("POST", "/checkouts/"+secondID+"/open", `{"accepted":true}`, 200)["data"].(map[string]any)
+	secondDeadline, _ := time.Parse(time.RFC3339Nano, secondOpened["access_expires_at"].(string))
+	secondServer, _ := time.Parse(time.RFC3339Nano, secondOpened["server_time"].(string))
+	span = secondDeadline.Sub(secondServer)
+	if span < 29*time.Minute+50*time.Second || span > 30*time.Minute+5*time.Second {
+		t.Fatalf("unopened purchase did not use latest 30 minute window: %v", span)
+	}
+}
+
+func TestPortalAccountResolvesConfiguredProfileMetadataLive(t *testing.T) {
+	f := newCapacityFixture(t)
+	ctx := context.Background()
+	f.request("PATCH", "/platform-product/1", `{"portal":{"active":true,"product_metadata":[{"title":"PIN","metadata":"pin"},{"title":"Hilang","metadata":"missing"}],"revision":1}}`, 200)
+	if _, err := f.pool.Exec(ctx, `UPDATE portal_http.account_profile SET metadata='{"pin":"0012","secret":"DO-NOT-LEAK"}' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	id, ap := readyAccessCheckout(t, f)
+	browser := newPortalBrowser(t, f.routes)
+	browser.call("POST", "/claims", `{"transaction_id":"`+ap+`"}`, 200)
+	browser.call("POST", "/checkouts/"+id+"/open", `{"accepted":true}`, 200)
+	account := browser.call("GET", "/checkouts/"+id+"/account", "", 200)["data"].(map[string]any)
+	entries := account["profile_metadata"].([]any)
+	if len(entries) != 2 {
+		t.Fatalf("wrong resolved metadata: %v", account["profile_metadata"])
+	}
+	if entries[0].(map[string]any)["title"] != "PIN" || entries[0].(map[string]any)["value"] != "0012" {
+		t.Fatalf("PIN not resolved: %v", entries[0])
+	}
+	if entries[1].(map[string]any)["value"] != "-" {
+		t.Fatalf("missing key must resolve to '-': %v", entries[1])
+	}
+	if _, ok := account["metadata"]; ok {
+		t.Fatal("raw profile metadata must not be returned")
+	}
+	encoded, _ := json.Marshal(account)
+	if strings.Contains(string(encoded), "DO-NOT-LEAK") || strings.Contains(string(encoded), `"secret"`) {
+		t.Fatalf("unconfigured profile metadata leaked: %s", encoded)
+	}
+	deadline := account["access_expires_at"].(string)
+
+	f.request("PATCH", "/platform-product/1", `{"portal":{"active":true,"product_metadata":[{"title":"PIN","metadata":"pin"},{"title":"Baru","metadata":"pin"}],"revision":2}}`, 200)
+	if _, err := f.pool.Exec(ctx, `UPDATE portal_http.account_profile SET metadata='{"pin":"9999"}' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	refreshed := browser.call("GET", "/checkouts/"+id+"/account", "", 200)["data"].(map[string]any)
+	entries = refreshed["profile_metadata"].([]any)
+	if entries[0].(map[string]any)["value"] != "9999" || entries[1].(map[string]any)["title"] != "Baru" || entries[1].(map[string]any)["value"] != "9999" {
+		t.Fatalf("live metadata refresh failed: %v", entries)
+	}
+	if refreshed["access_expires_at"] != deadline {
+		t.Fatal("metadata refresh changed access deadline")
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE portal_http.account_profile SET metadata='not-json' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	broken := browser.call("GET", "/checkouts/"+id+"/account", "", 200)["data"].(map[string]any)
+	for _, entry := range broken["profile_metadata"].([]any) {
+		if entry.(map[string]any)["value"] != "-" {
+			t.Fatalf("invalid profile metadata must fallback to '-': %v", entry)
+		}
+	}
+	if broken["access_expires_at"] != deadline {
+		t.Fatal("invalid metadata changed access deadline")
 	}
 }

@@ -4,8 +4,10 @@ package portalaccess
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,15 +58,78 @@ type Step struct {
 	Title       string  `json:"title"`
 	Description string  `json:"description"`
 }
+type ProfileMetadataEntry struct {
+	Title string `json:"title"`
+	Value string `json:"value"`
+}
 type Account struct {
 	Window
-	Login       string  `json:"login"`
-	Password    string  `json:"password"`
-	Profile     string  `json:"profile"`
-	Metadata    *string `json:"metadata,omitempty"`
-	EnableInbox bool    `json:"enable_inbox"`
-	EnableOTP   bool    `json:"enable_otp"`
-	Steps       []Step  `json:"login_steps"`
+	Login           string                 `json:"login"`
+	Password        string                 `json:"password"`
+	Profile         string                 `json:"profile"`
+	ProfileMetadata []ProfileMetadataEntry `json:"profile_metadata"`
+	EnableInbox     bool                   `json:"enable_inbox"`
+	EnableOTP       bool                   `json:"enable_otp"`
+	Steps           []Step                 `json:"login_steps"`
+}
+
+type profileMetadataConfig struct {
+	Title    string `json:"title"`
+	Metadata string `json:"metadata"`
+}
+
+const missingProfileMetadata = "-"
+
+// resolveProfileMetadata maps tenant-configured display titles to the obtained
+// account profile's metadata JSON. Keys are matched exactly at the top level.
+func resolveProfileMetadata(configured []byte, raw *string) []ProfileMetadataEntry {
+	result := []ProfileMetadataEntry{}
+	var items []profileMetadataConfig
+	if len(configured) > 0 && string(configured) != "null" {
+		if json.Unmarshal(configured, &items) != nil {
+			items = nil
+		}
+	}
+	values := map[string]any{}
+	if raw != nil && strings.TrimSpace(*raw) != "" {
+		decoder := json.NewDecoder(strings.NewReader(*raw))
+		decoder.UseNumber()
+		var parsed any
+		if decoder.Decode(&parsed) == nil {
+			if object, ok := parsed.(map[string]any); ok {
+				values = object
+			}
+		}
+	}
+	for _, item := range items {
+		result = append(result, ProfileMetadataEntry{
+			Title: item.Title,
+			Value: resolveMetadataValue(values, item.Metadata),
+		})
+	}
+	return result
+}
+
+func resolveMetadataValue(values map[string]any, key string) string {
+	raw, ok := values[key]
+	if !ok || raw == nil {
+		return missingProfileMetadata
+	}
+	switch value := raw.(type) {
+	case string:
+		if strings.TrimSpace(value) == "" {
+			return missingProfileMetadata
+		}
+		return value
+	case json.Number:
+		return value.String()
+	case float64:
+		return strconv.FormatFloat(value, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(value)
+	default:
+		return missingProfileMetadata
+	}
 }
 
 var apPattern = regexp.MustCompile(`^AP[A-Z2-7]{26}$`)
@@ -228,7 +293,11 @@ func (s *Store) Open(ctx context.Context, scope checkout.Scope, id uuid.UUID, ac
 		if err != nil {
 			return Window{}, err
 		}
-		end := g.now.Add(10 * time.Minute)
+		var windowMinutes int
+		if err := tx.QueryRow(ctx, `SELECT access_window_minutes FROM `+database.TenantTable(scope.Tenant, "platform_product_portal")+` WHERE platform_product_id=$1`, g.listing).Scan(&windowMinutes); err != nil {
+			return Window{}, err
+		}
+		end := g.now.Add(time.Duration(windowMinutes) * time.Minute)
 		for _, cutoff := range []time.Time{g.cutoff, g.retention} {
 			if cutoff.Before(end) {
 				end = cutoff
@@ -268,11 +337,14 @@ func (s *Store) Account(ctx context.Context, scope checkout.Scope, id uuid.UUID)
 	if err := authorize(ctx, tx, scope, &g); err != nil {
 		return Account{}, err
 	}
-	value := Account{Window: Window{id, g.now, *g.deadline}, Steps: []Step{}}
-	err = tx.QueryRow(ctx, `SELECT e.email,a.account_password,p.name,p.metadata,x.enable_inbox,x.enable_otp FROM `+database.TenantTable(scope.Tenant, "account")+` a JOIN `+database.TenantTable(scope.Tenant, "email")+` e ON e.id=a.email_id JOIN `+database.TenantTable(scope.Tenant, "account_profile")+` p ON p.id=$2 AND p.account_id=a.id JOIN `+database.TenantTable(scope.Tenant, "platform_product_portal")+` x ON x.platform_product_id=$3 WHERE a.id=$1`, g.account, g.profile, g.listing).Scan(&value.Login, &value.Password, &value.Profile, &value.Metadata, &value.EnableInbox, &value.EnableOTP)
+	value := Account{Window: Window{id, g.now, *g.deadline}, ProfileMetadata: []ProfileMetadataEntry{}, Steps: []Step{}}
+	var rawProfileMetadata *string
+	var configuredMetadata []byte
+	err = tx.QueryRow(ctx, `SELECT e.email,a.account_password,p.name,p.metadata,x.product_metadata,x.enable_inbox,x.enable_otp FROM `+database.TenantTable(scope.Tenant, "account")+` a JOIN `+database.TenantTable(scope.Tenant, "email")+` e ON e.id=a.email_id JOIN `+database.TenantTable(scope.Tenant, "account_profile")+` p ON p.id=$2 AND p.account_id=a.id JOIN `+database.TenantTable(scope.Tenant, "platform_product_portal")+` x ON x.platform_product_id=$3 WHERE a.id=$1`, g.account, g.profile, g.listing).Scan(&value.Login, &value.Password, &value.Profile, &rawProfileMetadata, &configuredMetadata, &value.EnableInbox, &value.EnableOTP)
 	if err != nil {
 		return Account{}, err
 	}
+	value.ProfileMetadata = resolveProfileMetadata(configuredMetadata, rawProfileMetadata)
 	rows, err := tx.Query(ctx, `SELECT m.storage_key,s.title,s.description FROM `+database.TenantTable(scope.Tenant, "portal_login_step")+` s LEFT JOIN `+database.TenantTable(scope.Tenant, "media_asset")+` m ON m.id=s.image_media_id AND m.state='ready' WHERE s.platform_product_id=$1 ORDER BY s.position`, g.listing)
 	if err != nil {
 		return Account{}, err

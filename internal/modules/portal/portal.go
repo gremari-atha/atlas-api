@@ -203,6 +203,7 @@ type configInput struct {
 	BrandName      string     `json:"brand_name"`
 	Whatsapp       string     `json:"whatsapp"`
 	Theme          string     `json:"theme"`
+	ColorTheme     string     `json:"color_theme"`
 	SalesEnabled   bool       `json:"sales_enabled"`
 	APIKey         string     `json:"api_key"`
 	WebhookSecret  string     `json:"webhook_secret"`
@@ -219,6 +220,7 @@ type configView struct {
 	BrandName               string     `json:"brand_name"`
 	Whatsapp                string     `json:"whatsapp"`
 	Theme                   string     `json:"theme"`
+	ColorTheme              string     `json:"color_theme"`
 	SalesEnabled            bool       `json:"sales_enabled"`
 	APIKeyConfigured        bool       `json:"api_key_configured"`
 	WebhookSecretConfigured bool       `json:"webhook_secret_configured"`
@@ -229,7 +231,7 @@ type configView struct {
 	WebhookURL              string     `json:"webhook_url,omitempty"`
 }
 
-const configSelect = `SELECT pr.id,pr.slug,c.brand_name,c.whatsapp,c.theme,c.sales_enabled,c.logo_media_id,c.revision,
+const configSelect = `SELECT pr.id,pr.slug,c.brand_name,c.whatsapp,c.theme,c.color_theme,c.sales_enabled,c.logo_media_id,c.revision,
 	COALESCE(p.merchant_code,''),COALESCE(p.api_key_encrypted,''),COALESCE(p.webhook_secret_encrypted,''),COALESCE(p.key_version,0),p.integration_identity
 	FROM %s c JOIN master.portal_registry pr ON pr.id=c.portal_id
 	LEFT JOIN %s p ON p.id=c.current_payment_config_id WHERE c.singleton`
@@ -243,7 +245,7 @@ type paymentSecrets struct {
 func scanConfig(row pgx.Row) (configView, paymentSecrets, error) {
 	var view configView
 	var secret paymentSecrets
-	err := row.Scan(&view.PortalID, &view.Slug, &view.BrandName, &view.Whatsapp, &view.Theme, &view.SalesEnabled, &view.LogoMediaID, &view.Revision, &view.MerchantCode, &secret.apiKey, &secret.webhook, &secret.version, &secret.identity)
+	err := row.Scan(&view.PortalID, &view.Slug, &view.BrandName, &view.Whatsapp, &view.Theme, &view.ColorTheme, &view.SalesEnabled, &view.LogoMediaID, &view.Revision, &view.MerchantCode, &secret.apiKey, &secret.webhook, &secret.version, &secret.identity)
 	view.Configured = err == nil
 	return view, secret, err
 }
@@ -274,7 +276,7 @@ func (h *Handler) maskedConfig(view configView, secret paymentSecrets) (configVi
 func (h *Handler) getConfig(w http.ResponseWriter, r *http.Request) {
 	view, secrets, err := scanConfig(h.db.QueryRow(r.Context(), configQuery(tenantID(r))))
 	if errors.Is(err, pgx.ErrNoRows) {
-		response.JSON(w, 200, map[string]any{"data": configView{Theme: "light"}})
+		response.JSON(w, 200, map[string]any{"data": configView{Theme: "light", ColorTheme: "ocean"}})
 		return
 	}
 	if err != nil {
@@ -308,6 +310,7 @@ func (h *Handler) webhookInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$`)
+var validColorThemes = map[string]bool{"ocean": true, "indigo": true, "emerald": true, "amber": true, "rose": true, "graphite": true}
 var whatsappPattern = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
 var merchantPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 var reservedSlugs = map[string]bool{"api": true, "assets": true, "portal": true, "media": true, "checkout": true, "payment": true, "claim": true, "account": true, "webhooks": true, "health": true}
@@ -324,6 +327,7 @@ func (h *Handler) putConfig(w http.ResponseWriter, r *http.Request) {
 		input.Theme = "light"
 	}
 	if len(input.BrandName) > 100 || (input.Theme != "light" && input.Theme != "dark") ||
+		(input.ColorTheme != "" && !validColorThemes[input.ColorTheme]) ||
 		(input.Whatsapp != "" && !whatsappPattern.MatchString(input.Whatsapp)) ||
 		(input.MerchantCode != "" && !merchantPattern.MatchString(input.MerchantCode)) ||
 		len(input.APIKey) > 4096 || len(input.WebhookSecret) > 4096 || input.Revision < 0 {
@@ -445,8 +449,15 @@ func (h *Handler) putConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	_, err = tx.Exec(r.Context(), `INSERT INTO `+database.TenantTable(tenant, "portal_config")+` (singleton,portal_id,sales_enabled,brand_name,whatsapp,theme,logo_media_id,current_payment_config_id,revision)
-		VALUES(true,$1,$2,$3,$4,$5,$6,$7,1) ON CONFLICT(singleton) DO UPDATE SET sales_enabled=EXCLUDED.sales_enabled,brand_name=EXCLUDED.brand_name,whatsapp=EXCLUDED.whatsapp,theme=EXCLUDED.theme,logo_media_id=EXCLUDED.logo_media_id,current_payment_config_id=EXCLUDED.current_payment_config_id,revision=portal_config.revision+1,updated_at=NOW()`, view.PortalID, input.SalesEnabled, input.BrandName, input.Whatsapp, input.Theme, input.LogoMediaID, paymentID)
+	colorTheme := input.ColorTheme
+	if colorTheme == "" {
+		colorTheme = view.ColorTheme
+		if colorTheme == "" {
+			colorTheme = "ocean"
+		}
+	}
+	_, err = tx.Exec(r.Context(), `INSERT INTO `+database.TenantTable(tenant, "portal_config")+` (singleton,portal_id,sales_enabled,brand_name,whatsapp,theme,color_theme,logo_media_id,current_payment_config_id,revision)
+		VALUES(true,$1,$2,$3,$4,$5,$6,$7,$8,1) ON CONFLICT(singleton) DO UPDATE SET sales_enabled=EXCLUDED.sales_enabled,brand_name=EXCLUDED.brand_name,whatsapp=EXCLUDED.whatsapp,theme=EXCLUDED.theme,color_theme=EXCLUDED.color_theme,logo_media_id=EXCLUDED.logo_media_id,current_payment_config_id=EXCLUDED.current_payment_config_id,revision=portal_config.revision+1,updated_at=NOW()`, view.PortalID, input.SalesEnabled, input.BrandName, input.Whatsapp, input.Theme, colorTheme, input.LogoMediaID, paymentID)
 	if err != nil {
 		fail(w, r, 503, "configuration_unavailable")
 		return

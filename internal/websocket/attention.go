@@ -325,6 +325,45 @@ func (h *Hub) handleBotAttentionReconcile(client *Client, raw json.RawMessage) {
 		})
 		h.notifyLiveAssistAttentionStatus(row.ID, "expired")
 	}
+	// Reconcile also re-joins any viewer sessions whose live assist request is
+	// still active after a temporary bot WS reconnect.
+	h.activateLiveAssistSessionsForBot(client, activeIDs)
+}
+
+func (h *Hub) activateLiveAssistSessionsForBot(client *Client, activeIDs []string) {
+	for _, requestID := range activeIDs {
+		h.mutex.Lock()
+		session := h.liveAssist[requestID]
+		matched := session != nil && session.TenantID == client.TenantID && session.BotName == client.Name
+		if matched {
+			session.BotDisconnected = false
+		}
+		h.mutex.Unlock()
+		if !matched {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), h.dbTimeout)
+		h.updateAttentionStatusForLiveAssist(ctx, client.TenantID, requestID, "processing")
+		cancel()
+		if err := h.ForwardToBot(client.TenantID, client.Name, mustJSON(map[string]any{
+			"event": "live-assist:join",
+			"data":  map[string]any{"requestId": requestID, "botName": client.Name},
+		})); err == nil {
+			h.mutex.RLock()
+			current := h.liveAssist[requestID]
+			var viewer *Client
+			if current != nil {
+				viewer = h.clients[current.ViewerClientID]
+			}
+			h.mutex.RUnlock()
+			if viewer != nil {
+				h.sendFrame(viewer, "live-assist:state", map[string]any{
+					"requestId": requestID,
+					"status":    "processing",
+				})
+			}
+		}
+	}
 }
 
 func (h *Hub) broadcastAttentionRow(ctx context.Context, tenantID, id, action string) {

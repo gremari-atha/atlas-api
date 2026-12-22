@@ -275,6 +275,12 @@ func (h *BotHandler) RespondAttention(w http.ResponseWriter, r *http.Request) {
 			"kind":             record.Kind,
 			"value":            value,
 		}); err != nil {
+			_, _ = h.dbPool.Exec(r.Context(), `
+				UPDATE master.attention_requests
+				SET status = 'pending', updated_at = now()
+				WHERE tenant_id = $1 AND id = $2::uuid AND status = 'processing'`,
+				uCtx.TenantID, id,
+			)
 			response.Error(w, http.StatusConflict, err.Error())
 			return
 		}
@@ -294,6 +300,12 @@ func (h *BotHandler) RespondAttention(w http.ResponseWriter, r *http.Request) {
 			"moduleInstanceId": record.ModuleInstanceID,
 			"kind":             record.Kind,
 		}); err != nil {
+			_, _ = h.dbPool.Exec(r.Context(), `
+				UPDATE master.attention_requests
+				SET status = 'pending', updated_at = now()
+				WHERE tenant_id = $1 AND id = $2::uuid AND status = 'processing'`,
+				uCtx.TenantID, id,
+			)
 			response.Error(w, http.StatusConflict, err.Error())
 			return
 		}

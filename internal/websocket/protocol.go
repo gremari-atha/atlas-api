@@ -51,13 +51,13 @@ var clientIncomingEvents = map[string]struct{}{
 	"bot:config-update":      {},
 	"bot:standby":            {},
 	"bot:resume":             {},
-	"bot:restart":              {},
-	"command:input-response":   {},
-	"live-assist:join":         {},
-	"live-assist:leave":        {},
-	"live-assist:input":        {},
-	"live-assist:finish":       {},
-	"live-assist:cancel":       {},
+	"bot:restart":            {},
+	"command:input-response": {},
+	"live-assist:join":       {},
+	"live-assist:leave":      {},
+	"live-assist:input":      {},
+	"live-assist:finish":     {},
+	"live-assist:cancel":     {},
 }
 
 func isNumericTaskID(taskID string) bool {

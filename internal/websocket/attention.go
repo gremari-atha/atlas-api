@@ -263,6 +263,9 @@ func (h *Hub) handleBotAttentionUpdate(client *Client, raw json.RawMessage) {
 		return
 	}
 	h.broadcastAttentionRow(ctx, client.TenantID, data.ID, "update")
+	if data.Status != nil {
+		h.notifyLiveAssistAttentionStatus(data.ID, *data.Status)
+	}
 }
 
 func nullableJSON(raw json.RawMessage) *string {
@@ -320,6 +323,7 @@ func (h *Hub) handleBotAttentionReconcile(client *Client, raw json.RawMessage) {
 			"action":  "update",
 			"request": row,
 		})
+		h.notifyLiveAssistAttentionStatus(row.ID, "expired")
 	}
 }
 

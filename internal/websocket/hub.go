@@ -77,6 +77,7 @@ type Hub struct {
 	subscriptionRefs map[string]map[string]int    // clientId -> eventName -> count
 	pendingBot       map[string][]pendingBotRequest
 	ledger           *taskLedgerStore
+	liveAssist       map[string]*liveAssistSession
 }
 
 // NewHub constructs a new Connection Hub
@@ -95,13 +96,18 @@ func NewHub(dbPool *pgxpool.Pool) *Hub {
 		subscriptionRefs: make(map[string]map[string]int),
 		pendingBot:       make(map[string][]pendingBotRequest),
 		ledger:           newTaskLedgerStore(dbPool),
+		liveAssist:       make(map[string]*liveAssistSession),
 	}
 }
 
 // Run executes the hub registration loop
 func (h *Hub) Run(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
 		select {
+		case <-ticker.C:
+			h.expireLiveAssistSessions()
 		case client := <-h.register:
 			h.mutex.Lock()
 			h.clients[client.ID] = client
@@ -109,6 +115,7 @@ func (h *Hub) Run(ctx context.Context) {
 			slog.Info("websocket client registered successfully", "client_id", client.ID, "name", client.Name, "tenant_id", client.TenantID)
 
 			if client.ConnectionType == "BOT" {
+				h.resumeLiveAssistSessionsForBot(client)
 				h.BroadcastEvent("bot:list-update:"+client.TenantID, h.GetActiveBotsList(client.TenantID))
 			}
 
@@ -615,6 +622,21 @@ func (h *Hub) handleIncomingEvent(client *Client, msg IncomingWSMessage) {
 
 	case "bot:attention-reconcile":
 		h.handleBotAttentionReconcile(client, msg.Data)
+
+	case "live-assist:join":
+		h.handleClientLiveAssistJoin(client, msg.Data)
+
+	case "live-assist:leave":
+		h.handleClientLiveAssistLeave(client, msg.Data)
+
+	case "live-assist:input", "live-assist:finish", "live-assist:cancel":
+		h.handleClientLiveAssistControl(client, msg.Event, msg.Data)
+
+	case "live-assist:state":
+		h.handleBotLiveAssistState(client, msg.Data)
+
+	case "live-assist:frame":
+		h.handleBotLiveAssistFrame(client, msg.Data)
 
 	case "bot:restart-ack":
 		// The acknowledgement is accepted for compatibility; restart is already fire-and-forget.

@@ -52,6 +52,10 @@ func (h *BotHandler) RegisterRoutes(r chi.Router, auth *middleware.AuthMiddlewar
 		r.Get("/log", h.GetLog)
 		r.Get("/api-key", h.GetAPIKey)
 		r.Post("/api-key", h.GenerateAPIKey)
+		r.Get("/attention", h.ListAttention)
+		r.Get("/attention/{id}", h.GetAttention)
+		r.Post("/attention/{id}/respond", h.RespondAttention)
+		r.Post("/attention/{id}/resend", h.ResendAttention)
 	})
 }
 

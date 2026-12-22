@@ -141,6 +141,7 @@ func (h *Hub) Run(ctx context.Context) {
 					}
 				}
 				h.mutex.Unlock()
+				h.releaseLiveAssistViewerByClient(client)
 
 				if client.ConnectionType == "BOT" {
 					h.BroadcastEvent("bot:list-update:"+client.TenantID, h.GetActiveBotsList(client.TenantID))
@@ -605,6 +606,15 @@ func (h *Hub) handleIncomingEvent(client *Client, msg IncomingWSMessage) {
 			slog.Warn("bot not found for control event", "event", msg.Event, "botName", data.BotName, "availableBots", connectedBotNames)
 			h.sendBotRequestResult(client, msg.Event, data.BotName, data.RequestID, "error", "bot is not connected", nil)
 		}
+
+	case "bot:attention-create":
+		h.handleBotAttentionCreate(client, msg.Data)
+
+	case "bot:attention-update":
+		h.handleBotAttentionUpdate(client, msg.Data)
+
+	case "bot:attention-reconcile":
+		h.handleBotAttentionReconcile(client, msg.Data)
 
 	case "bot:restart-ack":
 		// The acknowledgement is accepted for compatibility; restart is already fire-and-forget.

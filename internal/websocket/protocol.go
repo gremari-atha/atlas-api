@@ -37,6 +37,11 @@ var botIncomingEvents = map[string]struct{}{
 	"bot:restart-ack":           {},
 	"command:log":               {},
 	"command:input-request":     {},
+	"bot:attention-create":      {},
+	"bot:attention-update":      {},
+	"bot:attention-reconcile":   {},
+	"live-assist:state":         {},
+	"live-assist:frame":         {},
 }
 
 var clientIncomingEvents = map[string]struct{}{
@@ -46,8 +51,13 @@ var clientIncomingEvents = map[string]struct{}{
 	"bot:config-update":      {},
 	"bot:standby":            {},
 	"bot:resume":             {},
-	"bot:restart":            {},
-	"command:input-response": {},
+	"bot:restart":              {},
+	"command:input-response":   {},
+	"live-assist:join":         {},
+	"live-assist:leave":        {},
+	"live-assist:input":        {},
+	"live-assist:finish":       {},
+	"live-assist:cancel":       {},
 }
 
 func isNumericTaskID(taskID string) bool {
@@ -496,10 +506,10 @@ func (h *Hub) authorizeSubscription(client *Client, eventName string) error {
 		return fmt.Errorf("unknown event channel")
 	}
 
-	for _, prefix := range []string{"bot:list-update:", "bot:logs:", "bot:config:"} {
+	for _, prefix := range []string{"bot:list-update:", "bot:logs:", "bot:config:", "bot:attention:"} {
 		if strings.HasPrefix(eventName, prefix) {
 			remainder := strings.TrimPrefix(eventName, prefix)
-			if prefix == "bot:list-update:" {
+			if prefix == "bot:list-update:" || prefix == "bot:attention:" {
 				if remainder == client.TenantID {
 					return nil
 				}

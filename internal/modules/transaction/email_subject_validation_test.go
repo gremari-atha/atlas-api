@@ -6,7 +6,7 @@ func TestValidateEmailSubjectEventContext(t *testing.T) {
 	valid := "netflixOtp"
 	invalid := "netflix otp"
 
-	for _, method := range []string{"RAW", "OTP_EXTRACT", "NETFLIX_URL_EXTRACT", " otp_extract "} {
+	for _, method := range []string{"RAW", "OTP_EXTRACT", "NETFLIX_URL_EXTRACT", "CLAUDE_MAGIC_LINK", " otp_extract "} {
 		if err := validateEmailSubjectEventContext(&valid, method); err != nil {
 			t.Errorf("valid context rejected for %q: %v", method, err)
 		}

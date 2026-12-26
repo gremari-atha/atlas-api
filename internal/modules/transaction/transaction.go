@@ -190,7 +190,7 @@ var emailEventContextPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 func validateEmailSubjectEventContext(contextValue *string, extractMethod string) error {
 	switch strings.ToUpper(strings.TrimSpace(extractMethod)) {
-	case "RAW", "OTP_EXTRACT", "NETFLIX_URL_EXTRACT":
+	case "RAW", "OTP_EXTRACT", "NETFLIX_URL_EXTRACT", "CLAUDE_MAGIC_LINK":
 	default:
 		return nil
 	}
